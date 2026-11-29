@@ -1,0 +1,43 @@
+# Local Python environments and caches
+.venv/
+.python/
+.uv-cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+/build/
+/dist/
+*.egg-info/
+
+# Player data, exports and local verification notes
+data/
+/VALIDATION.md
+playerSaveData.txt
+clickerHeroSave.txt
+*.sqlite*
+*.db
+*.db-*
+*.log
+exports/
+backups/
+saves/
+*.sav
+clicker-heroes-report*.json
+clicker-heroes-report*.md
+*.zip
+
+# Credentials and machine-specific settings
+.env
+.env.*
+.streamlit/*
+!.streamlit/config.toml
+*.pem
+*.key
+.codex/
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

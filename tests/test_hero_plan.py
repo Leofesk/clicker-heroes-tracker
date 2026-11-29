@@ -1,0 +1,162 @@
+import pytest
+
+from clicker_heroes_tracker.decisions import (GAME_DATA, gild_review, gild_target, hero_review, hero_upgrade,
+                       last_upgrade_outcome, next_action, observe_run, recommendation_checks)
+from clicker_heroes_tracker.reports import game_report
+from .scenarios import run_history
+
+
+def samurai_run(**kwargs):
+    heroes = {"7": {"level": "200", "epicLevel": "2"}, "20": {"level": "200", "epicLevel": "5"}}
+    return run_history(heroes=heroes, gold="3e50", **kwargs)
+
+
+def test_affordable_hero_milestone_precedes_ordinary_ascension():
+    snapshots = samurai_run()
+    state = snapshots[-1][1]
+    action = next_action(state, [], snapshots)
+    assert action.kind == "hero" and "Самурай в маске" in action.title and "1500" in action.title
+    assert "200" in action.reason and "1.7005e50" in action.reason and "×4" in action.reason
+    assert hero_review(state, action).status == "recommended"
+    statuses = {c.kind: c for c in recommendation_checks(state, [], snapshots, action)}
+    assert statuses["ascend"].status not in {"recommended", "critical"}
+    assert "босса" in statuses["farm"].detail
+
+
+def test_hero_uses_gold_even_with_no_timing_samples():
+    snapshots = samurai_run(offsets=[0])
+    assert next_action(snapshots[-1][1], [], snapshots).kind == "hero"
+
+
+def test_hero_purchase_restarts_the_stall_window():
+    snapshots = samurai_run()
+    stamp, before = snapshots[-1]
+    for elapsed in range(60, 601, 60):
+        after = {**before, "gold": "1.29e50", "heroes": {
+            **before["heroes"], "7": {"level": "1500", "epicLevel": "2"}},
+            "play_seconds": before["play_seconds"] + elapsed}
+        snapshots.append((stamp + elapsed, after))
+        action = next_action(after, [], snapshots)
+        assert action.kind == ("farm" if elapsed < 600 else "ascend")
+        if elapsed == 60:
+            assert observe_run(after, snapshots).elapsed == 0
+
+
+def test_gilding_carry_restarts_the_stall_window():
+    snapshots = samurai_run()
+    for _, state in snapshots:
+        state["heroes"] = {**state["heroes"], "7": {"level": "1500", "epicLevel": "2"}}
+    stamp, previous = snapshots[-1]
+    after = {**previous, "heroes": {**previous["heroes"], "7": {"level": "1500", "epicLevel": "9"}},
+             "play_seconds": previous["play_seconds"] + 60}
+    snapshots.append((stamp + 60, after))
+    assert next_action(after, [], snapshots).kind == "farm"
+
+
+def test_hero_price_and_route_limits():
+    state = samurai_run()[-1][1]
+    state["gold"] = "1e34"
+    assert hero_upgrade(state) is None
+    state["gold"] = "3e50"
+    state["heroes"]["7"]["level"] = "1499"
+    assert hero_upgrade(state) is None
+    state["heroes"]["7"]["level"] = "999"
+    state["gold"] = "1e35"
+    assert "1000" in hero_upgrade(state).title
+    state["gold"] = "1e78"
+    state["heroes"]["28"] = {"level": "200", "epicLevel": "0"}
+    assert "Атлас" in hero_upgrade(state).title
+    state["gold"] = "1e280"
+    assert hero_upgrade(state) is None
+
+
+def test_first_transcension_takes_priority_over_hero_buy():
+    snapshots = samurai_run(transcensions=0, can_transcend=True, as_now=14)
+    assert next_action(snapshots[-1][1], [], snapshots).kind == "transcend"
+
+
+def test_one_more_damage_milestone_is_worth_buying_at_a_wall():
+    snapshots = samurai_run()
+    for _, state in snapshots:
+        state["heroes"]["7"]["level"] = "1500"
+        state["gold"] = "8e50"
+    assert hero_upgrade(snapshots[-1][1]) is None
+    action = next_action(snapshots[-1][1], [], snapshots)
+    assert action.kind == "hero" and "1525" in action.title
+
+
+def test_atlas_becomes_the_carry_when_his_725th_level_is_affordable():
+    state = samurai_run()[-1][1]
+    state["heroes"]["7"]["level"] = "2350"
+    state["heroes"]["28"] = {"level": "0", "epicLevel": "1"}
+    state["gold"] = "1e77"  # Enough to hire Atlas, below his level 725 price.
+    purchase = hero_upgrade(state, stalled=True)
+    assert purchase.upgrades == (("Самурай в маске", 2400),)
+    state["gold"] = "3e77"
+    purchase = hero_upgrade(state)
+    assert "Наймите" in purchase.title and "Атлас" in purchase.title and "725" in purchase.title
+    assert "×5" in purchase.reason
+
+
+def test_samurai_thousandth_level_has_a_special_damage_multiplier():
+    state = samurai_run()[-1][1]
+    state["heroes"]["7"]["level"] = "999"
+    state["gold"] = "1e35"
+    assert "×10" in hero_upgrade(state).reason
+
+
+def test_gilds_only_when_stalled_and_affordable_and_before_reset():
+    heroes = {"7": {"level": "2000", "epicLevel": "0"}, "20": {"level": "150", "epicLevel": "2"}}
+    setup = dict(heroes=heroes, heroSouls="160", gold="1e50",
+                 ancients={"5": {"level": "2000"}, "16": {"level": "4000000"}})
+    for changes, action_kind, gild_status in (({}, "gilds", "recommended"),
+            ({"zones": [500, 502, 504, 506, 508, 510]}, "farm", "ok"),
+            ({"offsets": [0,60]}, "farm", "unknown"), ({"heroSouls": "159"}, "farm", "ok")):
+        snaps = run_history(**{**setup, **changes})
+        state = snaps[-1][1]
+        obs = observe_run(state, snaps)
+        action = next_action(state, [], snaps, observation=obs)
+        assert action.kind == action_kind
+        assert gild_review(state, GAME_DATA, action, observation=obs).status == gild_status
+
+
+def test_spent_gold_preserves_developed_atlas_as_gild_target():
+    state = samurai_run()[-1][1]
+    state["heroes"]["28"] = {"level": "725", "epicLevel": "10"}
+    assert gild_target(state, GAME_DATA)[0] == "Атлас"
+    assert hero_upgrade(state, stalled=True) is None
+
+
+def test_unlocking_tsuchi_prevents_early_hero_switch_after_spending_gold():
+    state = samurai_run()[-1][1]
+    state["heroes"]["41"] = {"level": "1", "epicLevel": "10"}
+    assert gild_target(state, GAME_DATA)[0] == "Цути"
+    assert hero_upgrade(state, stalled=True) is None
+
+
+def test_phthalo_has_his_russian_game_name_in_advice_and_recorded_upgrade():
+    saves = run_history(offsets=[0, 60], heroes={"30": {"level": "975", "epicLevel": "1"}}, gold="1e123")
+    initial = saves[0][1]
+    action = next_action(initial, [], saves[:1])
+    assert action.kind == "hero" and "Хлорофил" in action.title
+    assert action.upgrades == (("Хлорофил", 1250),)
+    assert "Хлорофил" in hero_review(initial, action).detail
+    assert "Хлорофил" in gild_review(initial, GAME_DATA, action).detail
+
+    saves[1][1]["heroes"] = {"30": {"level": "1250", "epicLevel": "1"}}
+    outcome = last_upgrade_outcome(saves)
+    assert (outcome.hero, outcome.before_level, outcome.after_level) == ("Хлорофил", 975, 1250)
+    report = game_report(saves, [], upgrade=outcome)
+    assert report["после_усиления_героя"]["герой"] == "Хлорофил"
+    assert report["состояние"]["heroes"]["30"]["название"] == "Хлорофил"
+
+
+@pytest.mark.parametrize(("hero_id", "level", "name"), [
+    ("47", 116000, "Каду, страж могил"),
+    ("51", 602000, "Ас-разведчик Роза"),
+])
+def test_late_gild_rotation_recognizes_owned_level_after_spending_gold(hero_id, level, name):
+    heroes = {"20": {"level": "150", "epicLevel": "3"},
+              hero_id: {"level": str(level), "epicLevel": "7"}}
+    state = run_history(offsets=[0], heroes=heroes, gold="0")[-1][1]
+    assert gild_target(state, GAME_DATA) == (name, level, level, 3)

@@ -1,0 +1,829 @@
+"""Choose one manual next step for the idle build from the most recent save."""
+from dataclasses import dataclass
+from decimal import Decimal as D, InvalidOperation, localcontext
+from itertools import groupby
+from operator import itemgetter
+
+from .math_game import ANCIENTS, GAME_DATA, OUTSIDERS, affordable, idle_plan, outsider_cost, outsider_plan
+from .purchase_plan import plan_purchases
+from .relic_plan import plan_relics
+
+
+def number(value):
+    value = D(value)
+    if value.copy_abs() < 10**9:
+        return f"{value:,.2f}".rstrip("0").rstrip(".").replace(",", " ")
+    return f"{value:.4e}".replace("e+", "e")
+
+
+@dataclass(frozen=True)
+class Action:
+    kind: str
+    title: str
+    reason: str
+    upgrades: tuple = ()
+
+
+# The initial e12 gild-chart stages have a single damage hero and a simple
+# 1.07 level-cost curve. The later Wepwawet/Betty rotation needs separate rules.
+HERO_PRICES = {"7": D("1e5"), **{str(i): D(10) ** (55 + 15 * (i - 28)) for i in range(28, 41)}}
+HERO_STAGES = [
+    (int(threshold), hero_id, GAME_DATA["heroes"][hero_id], 2425 if hero_id == "7" else 1500)
+    for hero_id, _, threshold in GAME_DATA["gilds"] if int(threshold) < 280
+]
+
+
+def _hero_stage(state):
+    gold = D(state["gold"])
+    if gold >= D("1e280") or any(int(hero_id) > 40 and D(hero["level"]) > 0
+                                  for hero_id, hero in state["heroes"].items()):
+        return None
+    for stage in reversed(HERO_STAGES):
+        threshold, hero_id, _, _ = stage
+        entry = state["heroes"].get(hero_id)
+        level = int(D(entry["level"])) if entry is not None else 0
+        switch_level = 725 if hero_id == "28" else 1000
+        if level >= switch_level:
+            return stage
+        if gold.adjusted() >= threshold and (hero_id == "7" or entry is None or
+                                             _hero_levels_cost(hero_id, level, switch_level) <= gold):
+            return stage
+
+
+def _hero_levels_cost(hero_id, current, target):
+    # Ignoring Dogcog and rounding up gives an affordable upper bound.
+    return (HERO_PRICES[hero_id] * (D("1.07") ** target - D("1.07") ** current)
+            / D(".07")).to_integral_value(rounding="ROUND_CEILING")
+
+
+def hero_upgrade(state, *, stalled=False):
+    stage = _hero_stage(state)
+    if stage is None:
+        return None
+    _, hero_id, hero, cap = stage
+    entry = state["heroes"].get(hero_id)
+    if entry is None:
+        return None
+    current = int(D(entry["level"]))
+    if current >= cap:
+        return None
+    gold = D(state["gold"])
+    switch_level = 725 if hero_id == "28" else 1000
+    for target in range(cap, max(199, current), -25):
+        if (not stalled and target - current < 100 and target // 1000 == current // 1000
+                and not current < switch_level <= target):
+            break
+        price = _hero_levels_cost(hero_id, current, target)
+        if price <= gold:
+            title = (f"Наймите героя «{hero}» и поднимите его до уровня {target}" if current == 0
+                     else f"Поднимите уровень героя «{hero}» до {target}")
+            zone = state.get("run_zone")
+            next_step = (f"После покупки атакуйте босса зоны {(zone // 5 + 1) * 5}."
+                         if zone is not None else "После покупки продолжите продвижение к боссу.")
+            why = "Забег замедлился. " if stalled else ""
+            multiplier = 4
+            if target % 1000 == 0:
+                multiplier = 10
+            elif hero_id != "7" and 525 <= target <= 725:
+                multiplier = 5
+            return Action("hero", title, why + f"Сейчас уровень {current}. На уровне {target} срабатывает "
+                          f"множитель ×{multiplier} к личному урону героя. На покупку нужно до {number(price)} "
+                          f"золота, у вас {number(gold)}. " + next_step,
+                          ((hero, D(target)),))
+    return None
+
+
+def _hero_changed(old, later):
+    if old["heroes"] == later["heroes"]:
+        return False
+    for hero_id in old["heroes"].keys() | later["heroes"].keys():
+        before = old["heroes"].get(hero_id, {})
+        after = later["heroes"].get(hero_id, {})
+        if before == after:
+            continue
+        earlier_level = int(D(before.get("level", 0)))
+        level = int(D(after.get("level", 0)))
+        if ((max(earlier_level, level) >= 200 and earlier_level // 25 != level // 25)
+                or D(before.get("epicLevel", 0)) != D(after.get("epicLevel", 0))):
+            return True
+    return False
+
+
+def _equipped_relics_changed(old, later):
+    before, after = old.get("relic_inventory"), later.get("relic_inventory")
+    if before is None or after is None:
+        return False
+    if any(before.get(k) != after.get(k) for k in ("equipped", "idle_bonuses")):
+        return True
+    if "pieces" not in before or "pieces" not in after:
+        return False
+
+    def equipment(inventory):
+        return sorted(sorted(item["bonuses"].items()) for item in inventory["pieces"]
+                      if item["slot"] <= inventory["capacity"])
+
+    return equipment(before) != equipment(after)
+
+
+def plan_ancients(state, budget):
+    levels = {k: entry["level"] for k, entry in state["ancients"].items()}
+    discount_level = D(state["outsiders"].get("2", {}).get("level", 0))
+    cycle_zone = state.get("cycle_zone_record")
+    if cycle_zone is None:
+        cycle_zone = state.get("run_zone") or state["zone_record"]
+    return idle_plan(levels, D(budget), discount_level, D(state["power"]) / 100, cycle_zone)
+
+
+@dataclass(frozen=True)
+class ObservationPoint:
+    stamp: int
+    zone: int
+    pending: D
+
+
+@dataclass(frozen=True)
+class RunObservation:
+    samples: tuple[ObservationPoint, ...]
+    window: int
+    reset_reason: str
+
+    @property
+    def elapsed(self):
+        return self.samples[-1].stamp - self.samples[0].stamp if self.samples else 0
+
+    @property
+    def complete(self):
+        return self.elapsed >= self.window
+
+    @property
+    def gained_zones(self):
+        return max(0, self.samples[-1].zone - self.samples[0].zone) if self.samples else 0
+
+    @property
+    def gained_souls(self):
+        return self.samples[-1].pending - self.samples[0].pending if self.samples else D(0)
+
+    @property
+    def reward_percent(self):
+        return self.percent_at(self.samples[-1]) if self.samples else D(0)
+
+    def percent_at(self, point):
+        """Cumulative gain as a share of the final payout used by the stall rule."""
+        if not self.samples or not self.samples[-1].pending:
+            return D(0)
+        return (point.pending - self.samples[0].pending) / self.samples[-1].pending * 100
+
+    @property
+    def moving(self):
+        return bool(self.elapsed and (self.gained_zones > 1 or self.gained_souls > self.samples[-1].pending / 100))
+
+    @property
+    def stalled(self):
+        return self.complete and not self.moving
+
+    @property
+    def progress(self):
+        if self.complete:
+            return self.elapsed, self.gained_zones, self.gained_souls
+        return None
+
+
+def _timed_saves(snapshots):
+    # Prefer the enriched representation when two tracker versions saw one write.
+    for _, rows in groupby(reversed(snapshots), key=itemgetter(0)):
+        rows = list(rows)
+        complete = [r for r in rows if r[1].get("run_zone") is not None and r[1].get("play_seconds") is not None]
+        yield from complete or rows
+
+
+def _same_run(old, current):
+    return (old.get("ascensions") is not None and old["ascensions"] == current.get("ascensions")
+            and old.get("transcensions") is not None and old["transcensions"] == current.get("transcensions")
+            and (old.get("run_number") is None or current.get("run_number") is None
+                 or old["run_number"] == current["run_number"])
+            and (not old.get("run_started_ms") or old["run_started_ms"] == current.get("run_started_ms")))
+
+
+def observe_run(state, snapshots, window=300, *, income_only=False):
+    """Follow one active run; the income window includes purchases and farming earlier zones."""
+    if not snapshots:
+        return RunObservation((), window, "Ожидаем первое сохранение.")
+    if state.get("run_zone") is None:
+        return RunObservation((), window, "В последнем сохранении нет рекорда текущего забега.")
+    end = last_stamp = snapshots[-1][0]
+    later = state
+    points = []
+    reason = ""
+    for stamp, old in _timed_saves(snapshots):
+        gap = last_stamp - stamp
+        if not _same_run(old, state):
+            reason = "Начался новый забег."
+            break
+        if not 0 <= gap <= 120:
+            reason = "Между сохранениями был перерыв."
+            break
+        frontier = old.get("run_zone")
+        old_play, later_play = old.get("play_seconds"), later.get("play_seconds")
+        if (type(frontier) is not int or frontier < 0 or type(old_play) is not int
+                or old_play < 0 or type(later_play) is not int or later_play < 0):
+            reason = "Для оценки темпа нужны сохранения с рекордом забега и игровым таймером."
+            break
+        if not income_only:
+            if _equipped_relics_changed(old, later):
+                reason = "Отсчёт начался заново после изменения экипировки реликвий."
+                break
+            if old["ancients"] != later["ancients"] or old["outsiders"] != later["outsiders"] or _hero_changed(old, later):
+                reason = "Отсчёт начался заново после изменения уровней или позолоты."
+                break
+            selected = int(D(old["currentZoneHeight"]))
+            if frontier is not None and selected + 1 < frontier:
+                reason = "Темп измеряется у рекорда забега. В сохранении выбрана более ранняя зона."
+                break
+        try:
+            pending = D(old["pending"])
+        except (KeyError, TypeError, InvalidOperation):
+            pending = D("NaN")
+        if not pending.is_finite() or pending < 0:
+            reason = "В снимке отсутствует корректная ожидаемая награда."
+            break
+        if ((frontier is not None and later.get("run_zone") is not None and frontier > later["run_zone"])
+                or (points and pending > points[-1].pending)):
+            reason = "Рекорд зоны или ожидаемая награда уменьшились."
+            break
+        if (later_play - old_play) * 5 < gap * 4:
+            reason = "По игровому таймеру между сохранениями была пауза."
+            break
+        points.append(ObservationPoint(stamp, frontier, pending))
+        if end - stamp >= window:
+            break
+        last_stamp, later = stamp, old
+    return RunObservation(tuple(reversed(points)), window, reason)
+
+
+def recent_progress(state, snapshots, window=300):
+    return observe_run(state, snapshots, window).progress
+
+
+def outsider_purchase(state):
+    remaining = int(D(state["ancientSouls"]))
+    if remaining <= 0:
+        return None
+    total = int(D(state["ancientSoulsTotal"]))
+    targets = outsider_plan(total, max(100, min(state["zone_record"], 5460000)))
+    purchases = []
+    spent = 0
+    for kind in (6, 7, 8, 10, 2, 5, 3):
+        level = int(D(state["outsiders"].get(str(kind), {}).get("level", 0)))
+        invested = outsider_cost(level, kind)
+        cap = invested + remaining if kind == 3 else affordable(invested + remaining)
+        target = min(cap, targets[kind])
+        if target > level:
+            cost = outsider_cost(target, kind) - invested
+            spent += cost
+            remaining -= cost
+            purchases.append((OUTSIDERS[kind], D(target)))
+    if purchases:
+        return Action("outsiders", "Прокачайте чужаков",
+                      f"На эти уровни хватит уже доступных древних душ. Стоимость — {number(spent)}.",
+                      tuple(purchases))
+    return None
+
+
+def gild_target(state, game):
+    """Use the chart and retain a carry whose level already qualifies for its stage."""
+    gold = D(state["gold"])
+    row = next((r for r in reversed(game["gilds"]) if gold > 0 and gold.adjusted() >= int(r[2])), None)
+    # Spending most of the gold on a later carry must not move its gilds back
+    # to Samurai. Levels persist for the remainder of the current ascension.
+    stage = _hero_stage(state)
+    if stage is not None and (row is None or int(row[2]) < 280):
+        row = next(r for r in game["gilds"] if int(r[2]) == stage[0])
+    # Later rotations can return to the same hero repeatedly. A qualifying
+    # owned carry is stronger evidence of the stage than gold left after a buy.
+    if any(int(k) >= 41 and D(v["level"]) > 0 for k, v in state["heroes"].items()):
+        gold_stage = int(row[2]) if row else -1
+        for candidate in reversed(game["gilds"]):
+            threshold = int(candidate[2])
+            if threshold <= gold_stage or threshold < 500:
+                break
+            required = D(candidate[1].split("-")[0].replace(",", ""))
+            entry = state["heroes"].get(candidate[0], {})
+            if D(entry.get("level", 0)) >= required:
+                row = candidate
+                break
+    if not row:
+        return None
+    hero_id, levels, _ = row
+    entry = state["heroes"].get(hero_id, {})
+    count = sum(D(h["epicLevel"]) for h in state["heroes"].values()) - D(entry.get("epicLevel", 0))
+    return game["heroes"][hero_id], D(levels.split("-")[0].replace(",", "")), D(entry.get("level", 0)), count
+
+
+def gild_review(state, game, action, *, observation=None):
+    label = "Позолота"
+    if not state["transcensions"]:
+        return Check("gilds", label, "ok", "До первого Преодоления оставьте позолоту у текущих героев.")
+    target = gild_target(state, game)
+    if not target:
+        return Check("gilds", label, "ok", "До первого перехода по таблице позолоты выгоднее сохранить души.")
+    hero, required, level, count = target
+    if count == 0:
+        return Check("gilds", label, "ok", f"Для переноса на героя «{hero}» нет позолот у других героев.")
+    if level < required:
+        return Check("gilds", label, "ok", f"Пока сохраняйте позолоту. Ориентир для героя «{hero}» — уровень {number(required)}.")
+    if action and action.kind in ("ascend", "transcend"):
+        return Check("gilds", label, "ok", "Сохраните души до сброса и следующего расчёта.")
+    balance = D(state["heroSouls"])
+    _, spent, reserve = plan_ancients(state, balance)
+    # Keep the bank for the current Siyalatas level even if the planner could
+    # not afford any upgrades and consequently returned a zero reserve.
+    if D(state["ancients"].get("16", {}).get("level", 0)) == 0:
+        reserve = max(reserve, D(state["ancients"].get("5", {}).get("level", 0)) ** 2)
+    cost = count * 80
+    if balance < spent + reserve + cost:
+        return Check("gilds", label, "ok", f"Отложите перенос на героя «{hero}». Для него нужно {number(cost)} свободных душ.")
+    if observation is None or not observation.complete:
+        return Check("gilds", label, "unknown", "Сохраните души до оценки темпа по пяти минутам наблюдений.")
+    if not observation.stalled or (action and action.kind in {"hero", "outsiders"}):
+        return Check("gilds", label, "ok", "Оставьте позолоту на месте. Проверьте перенос при подтверждённом замедлении после прокачки.")
+    return Check("gilds", label, "recommended",
+                 f"Перенесите позолоту на героя «{hero}». Перенос {number(count)} шт. обойдётся в {number(cost)} душ героев.")
+
+
+@dataclass(frozen=True)
+class UpgradeOutcome:
+    hero: str
+    before_level: int
+    after_level: int
+    first: ObservationPoint
+    last: ObservationPoint
+    stop_reason: str
+
+    @property
+    def elapsed(self):
+        return self.last.stamp - self.first.stamp
+
+    @property
+    def gained_zones(self):
+        return self.last.zone - self.first.zone
+
+    @property
+    def gained_souls(self):
+        return self.last.pending - self.first.pending
+
+
+def _upgrade_interruption(old, later):
+    for hero_id, hero in later["heroes"].items():
+        previous = old["heroes"].get(hero_id, {})
+        before, after = D(previous.get("level", 0)), D(hero["level"])
+        if before != after:
+            name = GAME_DATA["heroes"].get(hero_id, f"ID {hero_id}")
+            return f"В следующем снимке изменился уровень героя «{name}» ({number(before)} → {number(after)})."
+    if old["heroes"] != later["heroes"]:
+        return "В следующем снимке изменилось распределение позолоты или состав героев."
+    if old["ancients"] != later["ancients"]:
+        return "В следующем снимке изменилась прокачка патриархов."
+    return "В следующем снимке изменилась прокачка чужаков."
+
+
+def last_upgrade_outcome(snapshots):
+    """Observe a carry milestone from its first recorded new level to the next interruption."""
+    if not snapshots:
+        return None
+    state = snapshots[-1][1]
+    saves = _timed_saves(snapshots)
+    later_stamp, later = next(saves)
+    end_stamp, end = later_stamp, later
+    stop_reason = ""
+    for stamp, old in saves:
+        if not _same_run(old, state):
+            break
+        if (old.get("run_zone") is None or later.get("run_zone") is None
+                or old.get("play_seconds") is None or later.get("play_seconds") is None
+                or old["run_zone"] > later["run_zone"] or old["play_seconds"] > later["play_seconds"]
+                or D(old["pending"]) > D(later["pending"])):
+            break
+        heroes_changed = old["heroes"] != later["heroes"]
+        if heroes_changed:
+            # The purchase can use up the gold that identified the hero's stage.
+            for snapshot in (later, old):
+                stage = _hero_stage(snapshot)
+                if not stage or stage[1] not in old["heroes"] or stage[1] not in later["heroes"]:
+                    continue
+                _, hero_id, name, _ = stage
+                before = int(D(old["heroes"][hero_id]["level"]))
+                after = int(D(later["heroes"][hero_id]["level"]))
+                if after < before:
+                    return None
+                if after >= 200 and after // 25 > before // 25:
+                    first = ObservationPoint(later_stamp, later["run_zone"], D(later["pending"]))
+                    last = ObservationPoint(end_stamp, end["run_zone"], D(end["pending"]))
+                    return UpgradeOutcome(name, before, after, first, last, stop_reason)
+        gap = later_stamp - stamp
+        if gap > 120 or (later["play_seconds"] - old["play_seconds"]) * 5 < gap * 4:
+            end_stamp, end = stamp, old
+            stop_reason = "Наблюдение завершено перед перерывом в игре или в записях."
+        elif _equipped_relics_changed(old, later):
+            end_stamp, end = stamp, old
+            stop_reason = "В следующем снимке изменилась экипировка реликвий."
+        elif heroes_changed or old["ancients"] != later["ancients"] or old["outsiders"] != later["outsiders"]:
+            end_stamp, end = stamp, old
+            stop_reason = _upgrade_interruption(old, later)
+        later_stamp, later = stamp, old
+    return None
+
+
+@dataclass(frozen=True)
+class AscensionAssessment:
+    observation: RunObservation
+    current_level: D | None
+    after_level: D | None
+    can_ascend: bool
+
+    @property
+    def _income_boundary(self):
+        points = self.observation.samples
+        if not points or not points[-1].pending:
+            return None
+        # A positive comparison means the gain is ABOVE one percent. Looking at
+        # the original endpoint coefficients preserves the exact decision boundary.
+        end = points[-1].pending
+        with localcontext(prec=max(28, len(end.as_tuple().digits) + 2)):
+            return (end * D(".99")).compare(points[0].pending)
+
+    @property
+    def within_income_limit(self):
+        boundary = self._income_boundary
+        return boundary is not None and boundary <= 0
+
+    @property
+    def slow_income(self):
+        return self.observation.complete and self.within_income_limit
+
+    @property
+    def strong_gain(self):
+        if self.current_level is None or self.after_level is None or self.current_level <= 0:
+            return False
+        with localcontext(prec=max(28, len(self.current_level.as_tuple().digits) + 1)):
+            return self.after_level >= 2 * self.current_level
+
+    @property
+    def ready(self):
+        return self.can_ascend and self.slow_income and self.strong_gain
+
+    @property
+    def growth_text(self):
+        obs = self.observation
+        pct = number(obs.reward_percent).replace(".", ",")
+        if pct == "1" and self._income_boundary:
+            return "< 1 %" if self._income_boundary < 0 else "> 1 %"
+        if pct == "0" and obs.gained_souls:
+            return "< 0,01 %"
+        return pct + " %"
+
+    def reason(self):
+        obs = self.observation
+        minutes, seconds = divmod(obs.elapsed, 60)
+        duration = f"{minutes} мин" + (f" {seconds} с" if seconds else "")
+        return (f"За {duration} пройдено новых зон — {obs.gained_zones}. "
+                f"Награда за Вознесение — {number(obs.samples[0].pending)} → {number(obs.samples[-1].pending)} душ. "
+                f"Прирост — {number(obs.gained_souls)} "
+                f"душ ({self.growth_text} от конечной награды, порог 1 %). "
+                f"По Idle-плану целевой уровень патриарха «{ANCIENTS[5]}» на текущий баланс — {number(self.current_level)}, "
+                f"после Вознесения — {number(self.after_level)}.")
+
+
+def assess_ascension(state, snapshots):
+    observation = observe_run(state, snapshots, window=900, income_only=True)
+    balance = D(state["heroSouls"])
+    current, _, _ = plan_ancients(state, balance)
+    try:
+        pending = D(state["pending"])
+    except (KeyError, TypeError, InvalidOperation):
+        pending = D("NaN")
+    after = None
+    if pending.is_finite() and pending >= 0 and 5 in current:
+        after = current[5]
+        if pending:
+            targets, _, _ = plan_ancients(state, balance + pending)
+            after = targets[5]
+    return AscensionAssessment(observation, current.get(5), after, state.get("can_ascend") is True)
+
+
+def relic_reset_detail(inventory, relic_plan, kind):
+    if not inventory:
+        return ""
+    if kind == "transcend" and (inventory["equipped"] or inventory["bag"]):
+        return "При Преодолении исчезнут все реликвии, включая надетые, и кузнечные ядра."
+    if kind != "ascend":
+        return ""
+    if inventory.get("complete") is False:
+        return ("Перед Вознесением проверьте экипировку и сумку в игре. "
+                "В сохранении удалось опознать не все предметы. После сброса останутся только надетые.")
+    if not inventory["bag"]:
+        return ""
+    if "pieces" not in inventory:
+        return ("Перед сбросом наденьте реликвии, которые хотите сохранить. "
+                "Игра предложит переработать оставшуюся сумку целиком.")
+    if relic_plan.moves:
+        return f"Перед Вознесением подготовьте экипировку. {relic_plan.title.rstrip('.')}. В новый забег перейдут только надетые вещи."
+    return relic_plan.salvage_note
+
+
+def next_action(state, events, snapshots, *, observation=None, ascension=None, relic_plan=None):
+    observation = observation or observe_run(state, snapshots)
+    ascension = ascension or assess_ascension(state, snapshots)
+    action = _progression_action(state, events, observation=observation, ascension=ascension)
+    relics = state.get("relic_inventory")
+    relic_plan = relic_plan or plan_relics(relics, state.get("ancients"))
+    if action.kind in {"ascend", "transcend"}:
+        reminder = relic_reset_detail(relics, relic_plan, action.kind)
+        if reminder:
+            return Action(action.kind, action.title, f"{action.reason} {reminder}", action.upgrades)
+    if relics and relics["bag"]:
+        if action.kind == "farm" and relic_plan.moves:
+            return Action("relics", relic_plan.title, relic_plan.detail)
+        if (action.kind == "farm" and "pieces" not in relics
+                and relics["equipped"] < relics["capacity"] and not observation.stalled):
+            return Action("relics", "Наденьте реликвию из сумки",
+                          f"Занято мест экипировки — {relics['equipped']} из {relics['capacity']}. "
+                          f"В сумке {relics['bag']}. Откройте реликвии в игре и поставьте предмет в свободное место, "
+                          "чтобы его бонус действовал в этом забеге.")
+    if action.kind == "farm":
+        _, outlook = _ascension_outlook(state, ascension)
+        return Action(action.kind, action.title, action.reason + " " + outlook)
+    return action
+
+
+def _progression_action(state, events, *, observation, ascension):
+    balance = D(state["heroSouls"])
+    zone = state.get("run_zone")
+    stalled = observation.stalled
+    gain = state.get("as_now")
+    if state.get("can_transcend") and gain is not None and gain > 0:
+        why = None
+        if state["transcensions"] == 0:
+            why = "Босс зоны 300 побеждён. Первое Преодоление откроет чужаков."
+        elif D(state["power"]) < 24:
+            runs = state.get("as_gain_runs")
+            if runs is not None and runs >= 3 and (stalled or (zone is not None and zone < 100)):
+                why = f"Завершено Вознесений с приростом древних душ в этом цикле — {runs}."
+        elif stalled and zone is not None:
+            # At high TP use the player's last two completed pushes in this cycle.
+            previous = [e["zone"] for e in events if e["kind"] == "ascension"
+                        and e["cycle"] == state["transcensions"] and e["zone"] > 0][-2:]
+            if len(previous) == 2 and max(*previous, zone) - min(*previous, zone) <= max(1, zone // 100):
+                why = (f"Два прошлых забега завершились на зонах {previous[0]} и {previous[1]}. "
+                       f"Текущий снова замедлился у зоны {zone}.")
+        if why:
+            return Action("transcend", "Сделайте Преодоление",
+                          f"{why} Ожидаемая награда сейчас — {number(gain)} древних душ.")
+
+    outsiders = outsider_purchase(state)
+    if outsiders:
+        return outsiders
+    if ascension.ready:
+        return Action("ascend", "Сделайте Вознесение", ascension.reason())
+    hero = hero_upgrade(state, stalled=stalled)
+    if hero:
+        return hero
+    if stalled:
+        gilds = gild_review(state, GAME_DATA, None, observation=observation)
+        if gilds.status == "recommended":
+            return Action("gilds", "Перенесите позолоту", gilds.detail)
+    ancient_plan = plan_ancients(state, balance)
+    if ancient_plan[1] > 0:
+        purchases = plan_purchases(state, balance, ancient_plan).purchases
+        first = purchases[0]
+        return Action("ancients", f"Поднимите уровень патриарха «{first.name}» до {number(first.target)}",
+                      f"Сейчас уровень {number(first.current)}. Добавьте {number(first.add)} ур. "
+                      f"за {number(first.cost)} душ. {first.reason}",
+                      tuple((row.name, row.target) for row in purchases))
+
+    current = int(D(state["currentZoneHeight"]))
+    if zone is None:
+        next_boss = max(5, (current + 4) // 5 * 5)
+        return Action("farm", f"Пройдите босса зоны {next_boss}",
+                      f"Сейчас открыта зона {current}. Для оценки продвижения нужен рекорд текущего забега.")
+    if current + 1 < zone:
+        return Action("farm", f"Вернитесь к зоне {zone + 1}",
+                      f"Сейчас открыта зона {current}. В этом забеге уже пройдена зона {zone}.")
+    if ascension.slow_income and ascension.strong_gain and state.get("can_ascend") is False:
+        amenhotep = D(state["heroes"].get("20", {}).get("level", 0))
+        title = ("Повысьте Аменхотепа до уровня 150" if amenhotep < 150 else
+                 "Накопите золото на Вознесение Аменхотепа")
+        return Action("farm", title, ascension.reason())
+    title = ("Продолжайте текущий забег" if observation.moving else
+             f"Продолжайте забег до босса зоны {(zone // 5 + 1) * 5}")
+    reason = f"Пройдена зона {zone}."
+    if observation.elapsed:
+        minutes, seconds = divmod(observation.elapsed, 60)
+        duration = f"{minutes} мин" + (f" {seconds} с" if seconds else "")
+        reason = (f"За {duration} пройдено новых зон — {observation.gained_zones}."
+                  if observation.gained_zones else f"За {duration} рекорд забега остался на зоне {zone}.")
+    return Action("farm", title, reason)
+
+
+@dataclass(frozen=True)
+class Check:
+    kind: str
+    label: str
+    status: str
+    detail: str
+
+
+def hero_review(state, action):
+    if action.kind == "hero":
+        stage = _hero_stage(state)
+        level = state["heroes"][stage[1]]["level"]
+        _, target = action.upgrades[0]
+        detail = f"{stage[2]} · уровень {number(level)} → {target}."
+        if stage[1] == "7":
+            detail += f" Следующий герой — {GAME_DATA['heroes']['28']}, когда хватит золота на уровень 725."
+        return Check("hero", "Герои", "recommended", detail)
+    if action.kind in {"ascend", "transcend"}:
+        return Check("hero", "Герои", "ok", "Уровни героев сбросятся. Выполните рекомендованный сброс.")
+    stage = _hero_stage(state)
+    if stage is None or stage[1] not in state["heroes"]:
+        return Check("hero", "Герои", "unknown", "Для текущей стадии нет подтверждённого плана прокачки за золото.")
+    if action.kind == "outsiders":
+        return Check("hero", "Герои", "unknown", "План героев пересчитается после прокачки чужаков.")
+    _, hero_id, name, _ = stage
+    current = number(state["heroes"][hero_id]["level"])
+    return Check("hero", "Герои", "ok", f"{name} — уровень {current}. "
+                 "Крупной покупки по текущему плану не требуется."
+                 + (f" Следующий герой — {GAME_DATA['heroes']['28']}, когда хватит золота на уровень 725."
+                    if hero_id == "7" else ""))
+
+
+def _farm_status(state, observation, action):
+    progress = observation.progress
+    if action.kind == "hero":
+        detail = "После покупки уровней включите продвижение и попробуйте ближайшего босса."
+        if progress is not None and progress[1] <= 1:
+            detail = f"За {progress[0] // 60} мин. продвижение — {progress[1]} зон. " + detail
+        return "recommended", detail
+    zone = state.get("run_zone")
+    if zone is None:
+        return "unknown", "Рекорд текущего забега появится со следующим игровым сохранением."
+    if action.kind in {"ascend", "transcend"}:
+        return "ok", f"Забег достиг зоны {zone}. Следующий шаг — сброс, указанный выше."
+    current = int(D(state["currentZoneHeight"]))
+    if current + 1 < zone:
+        return "recommended", f"Вы на зоне {current}. Вернитесь к продвижению на зоне {zone + 1}."
+    if progress is None:
+        if observation.moving:
+            return "ok", "После последнего усиления или начала наблюдения уже виден прирост."
+        return "unknown", f"Рекорд забега — {zone}. Для оценки темпа нужны пять минут наблюдений."
+    duration, gained, souls = progress
+    detail = (f"За {duration // 60} мин. пройдено зон — {gained}, "
+              f"прибавка к награде за Вознесение — {number(souls)} душ.")
+    if observation.stalled:
+        return "recommended", detail + " " + action.title + "."
+    return "ok", detail
+
+
+def _ancient_status(state, action):
+    ancient = state.get("ancients", {}).get("5", {})
+    if D(ancient.get("level", 0)) <= 0:
+        return "unknown", f"Для расчёта целевых уровней Idle нужен патриарх «{ANCIENTS[5]}»."
+    balance = D(state["heroSouls"])
+    if action.kind in {"ascend", "transcend"}:
+        return "ok", f"Сохраните {number(balance)} душ. Вернитесь к прокачке после сброса."
+    if action.kind == "ancients":
+        return "recommended", action.reason
+    if action.kind in {"hero", "gilds"} and balance > 0:
+        _, spent, _ = plan_ancients(state, balance)
+        if spent > 0:
+            return "recommended", (f"По текущему бюджету можно потратить {number(spent)} "
+                                   "душ на патриархов по Idle-плану.")
+    if action.kind == "outsiders" and balance > 0:
+        # The next outsider purchase can change the price of ancient levels.
+        return "unknown", "Пересчитаем доступные уровни после прокачки чужаков."
+    # next_action already checked affordable levels before selecting farm.
+    return "ok", (f"{ANCIENTS[5]} — уровень {number(ancient['level'])}. На балансе {number(balance)} "
+                  "душ. Дополнительных покупок по текущему Idle-плану нет.")
+
+
+def _ascension_status(state, ascension, action, urgency):
+    reward = number(state["pending"])
+    if action.kind == "transcend":
+        return "ok", f"Преодоление само засчитает Вознесение и ожидаемые {reward} душ."
+    if action.kind == "ascend":
+        status, timing = urgency
+        return status, (f"Используйте «Вознесение» Аменхотепа, чтобы получить {reward} душ. "
+                        f"После сброса откройте план патриархов на вкладке «Калькуляторы». {timing}").strip()
+    if action.kind == "outsiders":
+        return "ok", "Сначала используйте доступные древние души. Цена патриархов может измениться."
+    return _ascension_outlook(state, ascension)
+
+
+def _ascension_outlook(state, ascension):
+    """Explain the reset using its own availability, permanent gains and income window."""
+    if state.get("can_ascend") is None:
+        return "unknown", "Для проверки Вознесения нужны свежие данные об Аменхотепе и золоте."
+    if state["can_ascend"] is False:
+        level = D(state["heroes"].get("20", {}).get("level", 0))
+        if level < 150:
+            return "ok", f"Аменхотеп — уровень {number(level)}. Вознесение открывается на уровне 150."
+        return "unknown", (f"Вознесение пока недоступно. Аменхотеп — уровень {number(level)}, "
+                           f"золото на покупку его улучшений — {number(state['gold'])}.")
+    if D(state["pending"]) == 0:
+        return "ok", "За Вознесение сейчас начислится 0 душ."
+    if ascension.current_level is None or ascension.after_level is None:
+        return "unknown", f"Для сравнения уровней по Idle-плану нужен патриарх «{ANCIENTS[5]}»."
+    plan_note = ""
+    if not ascension.strong_gain:
+        plan_note = (f" Цель патриарха «{ANCIENTS[5]}» сейчас — {number(ascension.current_level)}, "
+                     f"после Вознесения — {number(ascension.after_level)}. Для рекомендации нужна цель вдвое выше.")
+    obs = ascension.observation
+    minutes, seconds = divmod(obs.elapsed, 60)
+    if not obs.complete:
+        status = "unknown" if ascension.strong_gain else "ok"
+        detail = (f"Для оценки Вознесения собрано {minutes}:{seconds:02d} из 15:00. "
+                  "Полный интервал дохода ещё не записан.")
+        return status, detail + plan_note
+    duration = f"{minutes} мин" + (f" {seconds} с" if seconds else "")
+    if obs.gained_souls:
+        detail = (f"За {duration} награда за Вознесение выросла на {number(obs.gained_souls)} душ "
+                  f"({ascension.growth_text} от конечной награды).")
+    else:
+        detail = f"За {duration} награда за Вознесение осталась прежней — {number(obs.samples[-1].pending)} душ (прирост 0 %)."
+    if not ascension.slow_income:
+        detail += " Это выше порога 1 % для Вознесения."
+    return "ok", detail + plan_note
+
+
+def _transcension_status(state, events, progress, action, urgency):
+    gain = state.get("as_now")
+    if state.get("can_transcend") is False:
+        return "ok", f"Рекорд — {state['zone_record']}. Для первого Преодоления пройдите зону 300."
+    if gain is None or state.get("can_transcend") is None:
+        return "unknown", "В сохранении недостаточно данных для оценки награды за Преодоление."
+    if action.kind == "transcend":
+        status, timing = urgency
+        return status, f"{action.reason} {timing}".strip()
+    if gain == 0:
+        return "ok", "Прогноз награды за Преодоление — 0 древних душ. Сохраните текущий цикл."
+    detail = f"Прогноз награды — {number(gain)} древних душ."
+    if D(state["power"]) < 24:
+        count = state.get("as_gain_runs")
+        if count is None:
+            return "unknown", detail + " Пока нет истории прироста древних душ по Вознесениям."
+        if count >= 3 and progress is None:
+            return "unknown", detail + f" Вознесений с приростом — {count}. Собираем данные о скорости забега."
+        return "ok", (detail + f" В этом цикле подтверждено Вознесений с приростом награды — {count}. "
+                      "Сохраните текущий цикл.")
+    previous = [e["zone"] for e in events if e["kind"] == "ascension"
+                and e["cycle"] == state["transcensions"] and e["zone"] > 0][-2:]
+    if len(previous) < 2:
+        return "unknown", detail + " Для сравнения на этой силе Преодоления нужны два завершённых забега."
+    if progress is None:
+        return "unknown", detail + " Для сравнения с завершёнными забегами нужен темп текущего забега."
+    return "ok", detail + f" Последние забеги завершились на зонах {previous[0]} и {previous[1]}. Сохраните цикл."
+
+
+def _outsider_status(state, action):
+    if "ancientSouls" not in state or "outsiders" not in state:
+        return "unknown", "Нужны остаток древних душ и текущие уровни чужаков."
+    balance = number(state["ancientSouls"])
+    if action.kind == "outsiders":
+        return "recommended", f"Свободно {balance} древних душ. {action.reason}"
+    if action.kind == "transcend":
+        return "ok", f"На балансе {balance} древних душ. Распределите души после Преодоления."
+    if D(state["ancientSouls"]) == 0:
+        return "ok", "Свободных древних душ — 0. Текущие уровни оставьте как есть."
+    return "ok", f"Сохраните {balance} древних душ. На доступное улучшение по плану их пока не хватает."
+
+
+def recommendation_checks(state, events, snapshots, action, *, observation=None, ascension=None, relic_plan=None):
+    observation = observation or observe_run(state, snapshots)
+    ascension = ascension or assess_ascension(state, snapshots)
+    progress = observation.progress
+    urgency = ("recommended", "")
+    if action.kind in {"ascend", "transcend"}:
+        longer = recent_progress(state, snapshots, window=600)
+        if longer is not None and longer[1] == 0 and longer[2] == 0:
+            urgency = ("critical", f"За {longer[0] // 60} мин. не прибавилось ни зон, ни душ за Вознесение.")
+    ascension_status, ascension_detail = _ascension_status(state, ascension, action, urgency)
+    ascension_label = "Вознесение — пока отложите"
+    if action.kind == "ascend":
+        ascension_label = "Вознесение — сделайте сейчас"
+    elif ascension_status == "unknown":
+        ascension_label = "Вознесение"
+    inventory = state.get("relic_inventory")
+    relic_plan = relic_plan or plan_relics(inventory, state.get("ancients"))
+    if action.kind == "transcend" and inventory and (inventory["equipped"] or inventory["bag"]):
+        relic_check = Check("relics", "Реликвии", "ok",
+                            relic_reset_detail(inventory, relic_plan, action.kind))
+    else:
+        label = "Реликвии" if relic_plan.status == "ok" else f"Реликвии · {relic_plan.title}"
+        relic_check = Check("relics", label, relic_plan.status, relic_plan.detail)
+    return (
+        Check("farm", "Фарм", *_farm_status(state, observation, action)),
+        Check("ancients", "Патриархи", *_ancient_status(state, action)),
+        Check("ascend", ascension_label, ascension_status, ascension_detail),
+        Check("transcend", "Преодоление", *_transcension_status(state, events, progress, action, urgency)),
+        Check("outsiders", "Чужаки", *_outsider_status(state, action)),
+        relic_check,
+    )

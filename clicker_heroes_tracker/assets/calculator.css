@@ -1,0 +1,56 @@
+.ch-purchases {
+    container-type: inline-size;
+    max-width: 68rem;
+    min-width: 0;
+    --ch-buy-line: color-mix(in srgb, currentColor 22%, transparent);
+    --ch-buy-shade: color-mix(in srgb, currentColor 4%, transparent);
+    --ch-buy-warm: #f2b83e;
+}
+.ch-purchases *, .ch-purchases *::before { box-sizing: border-box; }
+.ch-purchases .ch-buy-title { margin: .2rem 0 .7rem; padding: 0; font-size: 1.15rem; }
+.ch-buy-totals {
+    display: flex; flex-wrap: wrap; gap: .6rem 2rem; margin: 0 0 .95rem;
+    font-variant-numeric: tabular-nums;
+}
+.ch-buy-totals > div, .ch-buy-main, .ch-buy-levels, .ch-buy-cost { min-width: 0; overflow-wrap: anywhere; }
+.ch-buy-totals dt, .ch-buy-levels small, .ch-buy-cost small { font-size: .8rem; }
+.ch-buy-totals dd { margin: .2rem 0 0; font-weight: 680; font-size: 1.05rem; }
+.ch-buy-totals dd small { display: block; margin-top: .15rem; font-weight: 400; font-size: .8rem; }
+.ch-purchases .ch-buy-list { margin: 0; padding: 0; list-style: none; }
+.ch-purchases .ch-buy {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 11rem) minmax(0, 9rem);
+    align-items: start; gap: .55rem 1.5rem; margin: 0; padding: .8rem 1rem;
+    border-bottom: 1px solid var(--ch-buy-line);
+}
+.ch-purchases .ch-buy-first {
+    border: 1px solid var(--ch-buy-line); border-inline-start: .27rem solid var(--ch-buy-warm);
+    border-radius: .7rem; padding-inline-start: calc(1rem - .27rem);
+    background: color-mix(in srgb, var(--ch-buy-warm) 8%, transparent);
+}
+.ch-buy-priority {
+    display: block; font-size: .82rem; font-weight: 650; margin-bottom: .2rem;
+}
+.ch-buy-name, .ch-buy-levels b, .ch-buy-cost b { display: block; line-height: 1.4; }
+.ch-buy-name { font-size: 1.05rem; }
+.ch-buy-position { font-weight: 500; font-variant-numeric: tabular-nums; }
+.ch-purchases .ch-buy-reason { margin: .22rem 0 0; font-size: .91rem; line-height: 1.45; }
+.ch-buy-levels, .ch-buy-cost { font-variant-numeric: tabular-nums; }
+.ch-buy-levels span { font-size: .8rem; }
+.ch-buy-order, .ch-buy-done { margin-top: .55rem; }
+.ch-purchases summary { width: fit-content; max-width: 100%; cursor: pointer; padding-block: .25rem; }
+.ch-purchases summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.ch-purchases .ch-buy-order p, .ch-purchases .ch-buy-empty {
+    margin: .3rem 0; font-size: .92rem; line-height: 1.5;
+}
+.ch-purchases .ch-buy-done ul { display: flex; flex-wrap: wrap; gap: .4rem 1.3rem; margin: .4rem 0; padding: 0; }
+.ch-purchases .ch-buy-done li {
+    display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .4rem; margin: 0;
+    font-size: .88rem; overflow-wrap: anywhere;
+}
+.ch-buy-tick { display: inline-grid; place-items: center; width: 1.25rem; height: 1.25rem; border-radius: .3rem;
+    background: #8cebb1; color: #09291b; font-weight: 750; }
+@container (max-width: 43rem) {
+    .ch-purchases .ch-buy { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem 1rem; }
+    .ch-buy-main { grid-column: 1 / -1; }
+    .ch-buy-totals { gap: .5rem 1.2rem; }
+}
