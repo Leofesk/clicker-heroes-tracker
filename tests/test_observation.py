@@ -125,3 +125,14 @@ def test_buying_outsider_or_pre_atlas_damage_hero_restarts_window():
         for _, state in saves[-2:]:
             state[key] = {**state[key], num: {"level": "200", "epicLevel": "0"}}
         assert observe(saves).elapsed == 60
+
+
+@pytest.mark.parametrize(("gilded", "elapsed"), [("5", 300), ("32", 60)])
+def test_boss_stall_survives_gild_on_other_hero(gilded, elapsed):
+    heroes = {"5": {"level": "200", "epicLevel": "1"}, "32": {"level": "1400", "epicLevel": "2"}}
+    saves = run_history(gold="3e157", heroes=heroes, zones=[2104] * 6)
+    for _, state in saves[-2:]:
+        state["heroes"] = {**heroes, gilded: {**heroes[gilded], "epicLevel": "3"}}
+    observation = observe(saves)
+    assert observation.elapsed == elapsed
+    assert observation.stalled == (gilded != "32")

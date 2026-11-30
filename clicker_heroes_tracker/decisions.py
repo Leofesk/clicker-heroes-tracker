@@ -187,9 +187,83 @@ def hero_upgrade(state, *, stalled=False):
     return None
 
 
+def at_boss_frontier(state):
+    zone = state.get("run_zone")
+    return zone is not None and (zone + 1) % 5 == 0 and zone <= D(state["currentZoneHeight"]) <= zone + 1
+
+
+def at_boss_wall(state, observation):
+    return observation.stalled and at_boss_frontier(state)
+
+
+def frontier_age(observation, zone):
+    """Seconds since this frontier first appears in the uninterrupted window."""
+    for point in observation.samples:
+        if point.zone == zone:
+            return observation.samples[-1].stamp - point.stamp
+    return 0
+
+
+def _boss_hero_plan(state, income):
+    """Choose the nearest damage milestone on the established hero route."""
+    stage = _hero_stage(state)
+    if stage is None:
+        return None
+    _, hero_id, name, cap = stage
+    heroes = state["heroes"]
+    if hero_id not in heroes:
+        return None
+    current = int(D(heroes[hero_id]["level"]))
+    target = max(200, (current // 25 + 1) * 25)
+    limit = cap
+    if target > cap:
+        index = HERO_STAGES.index(stage) + 1
+        if index >= len(HERO_STAGES):
+            return None
+        _, hero_id, name, _ = HERO_STAGES[index]
+        if hero_id not in heroes:
+            return None
+        current = int(D(heroes[hero_id]["level"]))
+        target = 725 if hero_id == "28" else 1000
+        limit = target
+
+    # Build 6144: Dogcog reduces hero level prices by
+    # 99.99999999 * (1 - exp(-0.01 * effective level)) percent.
+    dogcog = D(state["ancients"].get("11", {}).get("level", 0))
+    inventory = state.get("relic_inventory") or {}
+    for piece in inventory.get("pieces", ()):
+        if piece["slot"] <= inventory["capacity"]:
+            dogcog += D(piece["bonuses"].get("19", 0))
+    price_factor = D("0.0000000001") + D("0.9999999999") * (-dogcog / 100).exp()
+
+    def milestone_cost(level):
+        return (_hero_levels_cost(hero_id, current, level) * price_factor).to_integral_value(rounding="ROUND_CEILING")
+
+    gold = D(state["gold"])
+    milestones = range(target, limit + 1, 25)
+    affordable_count = bisect_right(milestones, gold, key=milestone_cost)
+    if affordable_count:
+        target = milestones[affordable_count - 1]
+    price = milestone_cost(target)
+    zone = state["run_zone"]
+    choice = ((name, D(target)),)
+    price_note = (f"«{name}», уровень {current} → {target}. Для покупки нужно до {number(price)} золота, "
+                  f"на балансе {number(gold)}.")
+    age = frontier_age(income, zone)
+    if age:
+        minutes, seconds = divmod(age, 60)
+        price_note = f"Рекорд зоны {zone} держится как минимум {minutes} мин {seconds} с. " + price_note
+    retry = f"После покупки повторите босса зоны {zone + 1}."
+    if price <= gold:
+        return Action("hero", f"Поднимите уровень героя «{name}» до {target}", f"{price_note} {retry}", choice)
+    return Action("farm", f"Фармите зону {zone} для прокачки героя «{name}» до уровня {target}",
+                  f"{price_note} Осталось накопить до {number(price - gold)}. {retry}", choice)
+
+
 def _hero_changed(old, later):
     if old["heroes"] == later["heroes"]:
         return False
+    changed_gilds = set()
     for hero_id in old["heroes"].keys() | later["heroes"].keys():
         before = old["heroes"].get(hero_id, {})
         after = later["heroes"].get(hero_id, {})
@@ -199,9 +273,17 @@ def _hero_changed(old, later):
         level = int(D(after.get("level", 0)))
         early_purchase = (hero_id in EARLY_HIRE_COSTS and is_first_run_after_transcension(later)
                           and max(earlier_level, level) < 200 and earlier_level != level)
-        if (early_purchase or (max(earlier_level, level) >= 200 and earlier_level // 25 != level // 25)
-                or D(before.get("epicLevel", 0)) != D(after.get("epicLevel", 0))):
+        if early_purchase or (max(earlier_level, level) >= 200 and earlier_level // 25 != level // 25):
             return True
+        if D(before.get("epicLevel", 0)) != D(after.get("epicLevel", 0)):
+            changed_gilds.add(hero_id)
+    if changed_gilds:
+        # Near a stage transition either carry can still supply the damage.
+        # Keep the conservative reset until the chart identifies an owned hero.
+        for snapshot in (old, later):
+            row = _gild_row(snapshot, GAME_DATA)
+            if not row or D(snapshot["heroes"].get(row[0], {}).get("level", 0)) <= 0 or row[0] in changed_gilds:
+                return True
     return False
 
 
@@ -386,7 +468,7 @@ def outsider_purchase(state):
     return None
 
 
-def gild_target(state, game):
+def _gild_row(state, game):
     """Use the chart and retain a carry whose level already qualifies for its stage."""
     gold = D(state["gold"])
     row = next((r for r in reversed(game["gilds"]) if gold > 0 and gold.adjusted() >= int(r[2])), None)
@@ -408,6 +490,11 @@ def gild_target(state, game):
             if D(entry.get("level", 0)) >= required:
                 row = candidate
                 break
+    return row
+
+
+def gild_target(state, game):
+    row = _gild_row(state, game)
     if not row:
         return None
     hero_id, levels, _ = row
@@ -540,15 +627,18 @@ class AscensionAssessment:
     first_boss_reward: bool = False
 
     @property
-    def _income_boundary(self):
+    def _minimum_start_reward(self):
         points = self.observation.samples
         if not points or not points[-1].pending:
             return None
-        # A positive comparison means the gain is ABOVE one percent. Looking at
-        # the original endpoint coefficients preserves the exact decision boundary.
         end = points[-1].pending
         with localcontext(prec=max(28, len(end.as_tuple().digits) + 2)):
-            return (end * D(".99")).compare(points[0].pending)
+            return end * D(".99")
+
+    @property
+    def _income_boundary(self):
+        minimum = self._minimum_start_reward
+        return minimum.compare(self.observation.samples[0].pending) if minimum is not None else None
 
     @property
     def within_income_limit(self):
@@ -575,6 +665,33 @@ class AscensionAssessment:
     @property
     def first_run_payoff(self):
         return self.first_boss_reward and self.slow_income and self.observation.gained_zones <= 1
+
+    @property
+    def decision_wait_seconds(self):
+        """Earliest qualifying window if the current payout and frontier stay fixed."""
+        eligible = self.first_boss_reward if self.first_run else self.strong_gain
+        minimum = self._minimum_start_reward
+        if not self.can_ascend or not eligible or minimum is None:
+            return None
+        obs = self.observation
+        last = obs.samples[-1]
+        # The income rule compares endpoints. Small payouts after the threshold
+        # was reached need not postpone the decision by another full window.
+        start = next(point for point in obs.samples if point.pending >= minimum
+                     and (not self.first_run or last.zone - point.zone <= 1))
+        return max(0, start.stamp + obs.window - last.stamp)
+
+    def wait_detail(self):
+        wait = self.decision_wait_seconds
+        if not wait:
+            return ""
+        minutes, seconds = divmod(wait, 60)
+        duration = f"{minutes} мин" if minutes else ""
+        if seconds:
+            duration = (duration + f" {seconds} с").strip()
+        condition = "рекорд и награда сохранятся" if self.first_run else "награда сохранится"
+        return (f"До решения о Вознесении — ещё {duration} активной игры, если {condition}. "
+                "Трекер проверит условия при следующем автосохранении после этого срока.")
 
     @property
     def growth_text(self):
@@ -664,9 +781,14 @@ def next_action(state, events, snapshots, *, observation=None, ascension=None, r
                           f"Занято мест экипировки — {relics['equipped']} из {relics['capacity']}. "
                           f"В сумке {relics['bag']}. Откройте реликвии в игре и поставьте предмет в свободное место, "
                           "чтобы его бонус действовал в этом забеге.")
+    if (action.kind in {"farm", "hero"} and at_boss_frontier(state)
+            and (observation.stalled or frontier_age(ascension.observation, state["run_zone"]) >= observation.window)):
+        wait = ascension.wait_detail()
+        if wait:
+            return Action(action.kind, action.title, f"{action.reason} {wait}", action.upgrades)
     if action.kind == "farm":
         _, outlook = _ascension_outlook(state, ascension)
-        return Action(action.kind, action.title, action.reason + " " + outlook)
+        return Action(action.kind, action.title, action.reason + " " + outlook, action.upgrades)
     return action
 
 
@@ -703,8 +825,10 @@ def _progression_action(state, events, *, observation, ascension):
         title = ("Поднимите Аменхотепа до уровня 150" if D(state["heroes"].get("20", {}).get("level", 0)) < 150
                  else "Накопите золото на улучшения для Вознесения Аменхотепа")
         return Action("farm", title, ascension.reason())
-    hero = hero_upgrade(state, stalled=stalled)
-    if hero:
+    boss_plan = _boss_hero_plan(state, ascension.observation) if at_boss_wall(state, observation) else None
+    hero = boss_plan or hero_upgrade(state, stalled=stalled)
+    # Spending souls or unlocking Ascension can take priority while saving gold.
+    if hero and (boss_plan is None or hero.kind == "hero"):
         return hero
     if stalled:
         gilds = gild_review(state, GAME_DATA, None, observation=observation)
@@ -732,6 +856,17 @@ def _progression_action(state, events, *, observation, ascension):
         title = ("Повысьте Аменхотепа до уровня 150" if amenhotep < 150 else
                  "Накопите золото на Вознесение Аменхотепа")
         return Action("farm", title, ascension.reason())
+    if boss_plan:
+        return boss_plan
+    if (not observation.complete and at_boss_frontier(state)
+            and frontier_age(ascension.observation, zone) >= observation.window):
+        stage = _hero_stage(state)
+        if stage and D(state["heroes"].get(stage[1], {}).get("level", 0)) > 0:
+            level = number(state["heroes"][stage[1]]["level"])
+            minutes, seconds = divmod(observation.elapsed, 60)
+            return Action("farm", f"Повторите попытку на боссе зоны {zone + 1}",
+                          f"«{stage[2]}» уже на уровне {level}. Для оценки продвижения с текущей прокачкой "
+                          f"собрано {minutes}:{seconds:02d} из {observation.window // 60}:00.")
     title = ("Продолжайте текущий забег" if observation.moving else
              f"Продолжайте забег до босса зоны {(zone // 5 + 1) * 5}")
     reason = f"Пройдена зона {zone}."
@@ -752,10 +887,10 @@ class Check:
 
 
 def hero_review(state, action):
-    if action.kind == "hero":
+    if action.kind == "hero" or (action.kind == "farm" and action.upgrades):
         stage = _hero_stage(state)
-        if stage is None:
-            return Check("hero", "Герои", "recommended", action.title + ".")
+        if stage is None or action.upgrades[0][0] != stage[2] or action.kind == "farm":
+            return Check("hero", "Герои", "recommended" if action.kind == "hero" else "ok", action.title + ".")
         level = state["heroes"][stage[1]]["level"]
         _, target = action.upgrades[0]
         detail = f"{stage[2]} · уровень {number(level)} → {target}."
