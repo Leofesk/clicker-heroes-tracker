@@ -382,6 +382,12 @@ class SaveReader:
         self._lock = threading.Lock()
         self._signature = None
 
+    @property
+    def signature(self):
+        """File timestamp (ns) and size of the most recently ingested save."""
+        with self._lock:
+            return self._signature
+
     def refresh(self, *, force=False):
         """Check the file and return the modification time of the last valid read."""
         with self._lock:

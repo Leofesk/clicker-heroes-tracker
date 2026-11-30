@@ -29,7 +29,8 @@ def test_dashboard_refreshes_and_recovers_from_an_incomplete_save(tmp_path, monk
         assert (root / "VERSION").read_text().strip() in app.title[0].value
         assert any("Автообновление каждые 5 с" in c.value for c in app.caption)
         assert all(b.label != "Обновить данные" for b in app.button)
-        assert app.metric[0].value == "17"
+        assert not app.metric and not app.code
+        assert not app.get("vega_lite_chart")
 
         journal = tmp_path / "data" / "history.recommendations.jsonl"
         initial = json.loads(journal.read_text(encoding="utf-8"))
@@ -41,12 +42,25 @@ def test_dashboard_refreshes_and_recovers_from_an_incomplete_save(tmp_path, monk
         assert not app.exception
         assert len(journal.read_text(encoding="utf-8").splitlines()) == 1
 
+        app.session_state.tracker_tab = "Обзор"
+        app.run()
+        assert app.metric[0].value == "17"
+        app.session_state.tracker_tab = "Экспорт"
+        app.run()
+        assert len(app.code) == 1 and not app.metric
+        app.session_state.tracker_tab = "Аналитика"
+        app.run()
+        assert app.get("vega_lite_chart")
+        app.selectbox[1].select("Вознесение").run()
+        app.session_state.tracker_tab = "Что делать сейчас"
+        app.run()
+        assert app.selectbox[1].value == "Вознесение"
+
         source.write_bytes(b"{")
         app.run()
         assert not app.exception
         assert any("сейчас недоступно" in w.value for w in app.warning)
         assert any("Ожидаем новое сохранение" in e.proto.body for e in app.get("html"))
-        assert app.metric[0].value == "17"
         latest = json.loads(journal.read_text(encoding="utf-8").splitlines()[-1])
         assert latest["observed"] == initial["observed"]
         assert latest["card"]["stale"] and latest["card"]["title"] == "Ожидаем новое сохранение"
@@ -55,7 +69,6 @@ def test_dashboard_refreshes_and_recovers_from_an_incomplete_save(tmp_path, monk
         source.write_text(json.dumps(save), encoding="utf-8")
         app.run()
         assert not app.exception
-        assert app.metric[0].value == "18"
         latest = json.loads(journal.read_text(encoding="utf-8").splitlines()[-1])
         assert latest["zone"] == "18" and not latest["card"]["stale"]
     finally:

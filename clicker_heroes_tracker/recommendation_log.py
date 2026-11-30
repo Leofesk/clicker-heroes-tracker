@@ -16,8 +16,7 @@ def window_summary(observation):
 
 
 class RecommendationJournal(RotatingFileHandler):
-    def __init__(self, history_path, version):
-        self.version = version
+    def __init__(self, history_path):
         super().__init__(
             history_path.with_suffix(".recommendations.jsonl"), maxBytes=8 * 1024 * 1024,
             backupCount=7, encoding="utf-8", delay=True)
@@ -28,9 +27,9 @@ class RecommendationJournal(RotatingFileHandler):
         # Propagate write and rotation errors to record(), which retries on the next refresh.
         raise
 
-    def record(self, observed, state, action, observation, ascension, checks, *, title, reason, status, stale):
+    def record(self, observed, state, action, observation, ascension, checks, *, version, title, reason, status, stale):
         entry = {
-            "version": self.version,
+            "version": version,
             "observed": observed,
             "cycle": state.get("transcensions"),
             "run": state.get("run_number"),

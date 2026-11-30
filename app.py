@@ -51,7 +51,7 @@ def open_tracker(path):
                         format="%(asctime)s %(levelname)s %(message)s", force=True)
     history = History(history_path_for_source(store, path))
     reader = SaveReader(path, history)
-    return history, reader, monitor(reader), RecommendationJournal(history.path, VERSION)
+    return history, reader, monitor(reader), RecommendationJournal(history.path)
 
 
 def analytics_chart(points, axis, field, label, *, chronological=False):
@@ -141,11 +141,15 @@ def show_run_comparison(comparison):
         st.caption("В истории недостаточно данных, чтобы измерить время возврата к прежнему рекорду.")
 
 
-def show_analytics(snapshots, events):
+def show_analytics(snapshots, events, *, visible):
     cycles = sorted({s["transcensions"] for _, s in snapshots} | {e["cycle"] for e in events},
                     reverse=True)
     cycle = st.selectbox("Цикл Преодоления", [None, *cycles],
                          format_func=lambda n: "Все циклы" if n is None else f"Цикл {n + 1}")
+    if not visible:
+        # Keep both filter widgets mounted so switching tabs preserves selections.
+        st.selectbox("Тип события", ["Все события", *LABELS.values()])
+        return
     comparison = compare_current_run(snapshots, events, cycle)
     if comparison:
         show_run_comparison(comparison)
@@ -200,16 +204,59 @@ def show_analytics(snapshots, events):
         st.caption("В журнале пока нет событий для выбранных фильтров.")
 
 
+def show_overview(observed, state, action, inventory, relic_plan):
+    metrics = [("Текущая зона", state["currentZoneHeight"]), ("Рекорд зоны", state["zone_record"]),
+               ("Души на балансе", state["heroSouls"]), ("Если вознестись сейчас", state["pending"]),
+               ("Древние души", state["ancientSouls"]), ("Рубины", state["rubies"])]
+    for column, (name, value) in zip(st.columns(len(metrics)), metrics):
+        column.metric(name, pretty(value))
+    st.write(f"Сила Преодоления **{format_power(D(state['power']), D(state['ancientSoulsTotal']))}** · "
+             f"Всего древних душ **{pretty(state['ancientSoulsTotal'])}**")
+    with st.expander("Из чего складывается награда за Вознесение"):
+        levels = sum(int(D(row["level"])) for row in state["heroes"].values())
+        from_levels, towards_next = divmod(levels, 2000)
+        st.markdown(f"К моменту сохранения игра записала **{pretty(state['primalSouls'])}** ожидающих душ. "
+                    f"Ещё **{pretty(from_levels)}** дадут за **{pretty(levels)}** суммарных уровней героев. "
+                    f"Итого при Вознесении **+{pretty(state['pending'])}** к балансу.")
+        st.caption(f"Каждые 2 000 уровней героев приносят одну дополнительную душу. "
+                   f"До следующей такой души осталось уровней — {pretty(2000 - towards_next)}. "
+                   "[Руководство Playsaurus по Вознесению](https://blog.clickerheroes.com/when-to-ascend-in-clicker-heroes/)")
+    st.subheader("Реликвии")
+    if datetime.now(timezone.utc).timestamp() - observed > 120:
+        written_at = datetime.fromtimestamp(observed, ZoneInfo("Europe/Moscow"))
+        st.caption(f"Разбор по сохранению от {written_at:%d.%m.%Y %H:%M:%S} МСК.")
+    if action.kind == "transcend":
+        overview_note = relic_reset_detail(inventory, relic_plan, action.kind) or relic_plan.detail
+    else:
+        overview_note = relic_plan.detail
+    st.html(f'<p>{escape(overview_note)}</p>')
+    items = relic_items_html(inventory, relic_plan, transcend=action.kind == "transcend")
+    if items:
+        st.html(items)
+    for field, title, names in (("heroes", "Герои", GAME["heroes"]),
+                                 ("ancients", "Патриархи", ANCIENTS),
+                                 ("outsiders", "Чужаки", OUTSIDERS)):
+        st.subheader(title)
+        st.dataframe([{"Имя": names.get(k, names.get(int(k), f'ID {k}')),
+                       "Уровень": pretty(v["level"]),
+                       **({"Позолота": pretty(v["epicLevel"])} if field == "heroes" else {})}
+                      for k, v in sorted(state[field].items(), key=lambda item: int(item[0]))
+                      if field != "outsiders" or int(k) in OUTSIDERS or D(v["level"]) > 0],
+                     hide_index=True)
+
+
 def ancient_budget_key(state):
     return f"ancient_budget_{state['transcensions']}_{state['ascensions']}_{state.get('run_started_ms')}"
 
 
-def show_ancient_calculator(state, action):
+def show_ancient_calculator(state, action, *, visible):
     budget_key = ancient_budget_key(state)
     if budget_key not in st.session_state:
         st.session_state[budget_key] = "После Вознесения" if action.kind == "ascend" else "Сейчас"
     mode = st.radio("Когда покупать уровни", ["Сейчас", "После Вознесения"],
                     index=None, key=budget_key, horizontal=True)
+    if not visible:
+        return
     future = mode == "После Вознесения"
     balance = D(state["heroSouls"])
     budget = balance + D(state["pending"]) if future else balance
@@ -228,7 +275,7 @@ def show_ancient_calculator(state, action):
                         "[Руководство Playsaurus по Idle](https://blog.clickerheroes.com/clicker-heroes-idle-dps-the-ultimate-guide/)")
 
 
-def show_outsider_calculator(state):
+def show_outsider_calculator(state, *, visible):
     st.caption("План после полного перераспределения. Модель Driej ориентирована на продвижение зон.")
     souls = st.text_input("Бюджет древних душ", str(int(D(state["ancientSoulsTotal"]))))
     zone = st.number_input("Целевая зона", 100, 5460000,
@@ -245,6 +292,8 @@ def show_outsider_calculator(state):
         except (ValueError, ArithmeticError):
             st.session_state.pop("outsider_result", None)
             st.error("Введите целое неотрицательное число древних душ.")
+    if not visible:
+        return
     result = st.session_state.get("outsider_result")
     if result and (requested_budget, zone) == result[:2]:
         budget, target, plan = result
@@ -357,7 +406,7 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
         status_label="" if overall == "ok" else STATUS[overall][1],
         title=title, reason=reason, pace=pace, upgrade=upgrade_note(upgrade), stale=stale))
     journal.record(observed, state, action, observation, ascension, checks,
-                   title=title, reason=reason, status=overall, stale=stale)
+                   version=VERSION, title=title, reason=reason, status=overall, stale=stale)
     with st.expander(f"Советы по записи от {when}") if stale else st.container():
         if stale:
             st.write(f"Совет на момент записи — **{action.title}**. {action.reason}")
@@ -419,11 +468,7 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
 st.title(f"Clicker Heroes Tracker :gray-badge[{VERSION}]")
 
 
-@st.fragment(run_every="5s")
-def dashboard(loaded_revision):
-    if loaded_revision != dashboard_revision():
-        # Replace this session's old fragment and its imported renderers together.
-        st.rerun()
+def check_save():
     checked = datetime.now(ZoneInfo("Europe/Moscow"))
     refresh_note = f"Автообновление каждые 5 с · Проверено {checked:%H:%M:%S} МСК"
     refresh_status = st.empty()
@@ -444,7 +489,7 @@ def dashboard(loaded_revision):
     try:
         history, reader, _, journal = open_tracker(path)
         # A hot reload may leave the previous reader and worker in the resource cache.
-        if type(reader) is not SaveReader:
+        if type(reader) is not SaveReader or type(journal) is not RecommendationJournal:
             open_tracker.clear(path)
             history, reader, _, journal = open_tracker(path)
     except SAVE_ERRORS as error:
@@ -467,11 +512,37 @@ def dashboard(loaded_revision):
         written = datetime.fromtimestamp(through, ZoneInfo("Europe/Moscow"))
         saved_label = f" · Сохранение {written:%d.%m.%Y %H:%M:%S} МСК"
     refresh_status.caption(refresh_note + saved_label)
+    return path, history, reader, journal, through, save_available
+
+
+@st.fragment(run_every="5s")
+def poll_save(loaded_revision):
+    if loaded_revision != dashboard_revision():
+        st.rerun()
+    result = check_save()
+    key = None
+    if result is not None:
+        path, _, reader, _, through, available = result
+        now = datetime.now(timezone.utc).timestamp()
+        observed = st.session_state.get("displayed_observed")
+        key = (path, through, reader.signature, available, observed is not None and now - observed > 120,
+               through is not None and now - through > 300)
+    # Leave the dashboard and its scroll position alone between saves. Refresh
+    # it once when a save, availability or time-dependent notice changes.
+    changed = st.session_state.get("last_poll", key) != key
+    st.session_state.last_poll = key
+    if changed:
+        st.rerun()
+    return result
+
+
+def dashboard(path, history, reader, journal, through, save_available):
     try:
         snapshots, events = history.read(through=int(through) if through is not None else None)
     except SAVE_ERRORS as error:
         logging.warning("Ошибка чтения истории (%s)", type(error).__name__)
         st.warning("Не удалось прочитать историю. Трекер повторит проверку через 5 секунд.")
+        st.session_state.last_poll = None
         return
     if snapshots:
         _, latest = snapshots[-1]
@@ -488,6 +559,7 @@ def dashboard(loaded_revision):
         st.info("Ожидание первого сохранения. Ошибки чтения записываются в data/tracker.log.")
         return
     observed, state = snapshots[-1]
+    st.session_state.displayed_observed = observed
     observation = observe_run(state, snapshots)
     ascension = assess_ascension(state, snapshots)
     inventory = state.get("relic_inventory")
@@ -501,58 +573,27 @@ def dashboard(loaded_revision):
     with advice:
         show_recommendations(observed, state, events, snapshots, observation, ascension, action, gilds, upgrade,
                              relic_plan, save_available=save_available, journal=journal)
-    with overview:
-        metrics = [("Текущая зона", state["currentZoneHeight"]), ("Рекорд зоны", state["zone_record"]),
-                   ("Души на балансе", state["heroSouls"]), ("Если вознестись сейчас", state["pending"]),
-                   ("Древние души", state["ancientSouls"]), ("Рубины", state["rubies"])]
-        for column, (name, value) in zip(st.columns(len(metrics)), metrics):
-            column.metric(name, pretty(value))
-        st.write(f"Сила Преодоления **{format_power(D(state['power']), D(state['ancientSoulsTotal']))}** · "
-                 f"Всего древних душ **{pretty(state['ancientSoulsTotal'])}**")
-        with st.expander("Из чего складывается награда за Вознесение"):
-            levels = sum(int(D(row["level"])) for row in state["heroes"].values())
-            from_levels, towards_next = divmod(levels, 2000)
-            st.markdown(f"К моменту сохранения игра записала **{pretty(state['primalSouls'])}** ожидающих душ. "
-                        f"Ещё **{pretty(from_levels)}** дадут за **{pretty(levels)}** суммарных уровней героев. "
-                        f"Итого при Вознесении **+{pretty(state['pending'])}** к балансу.")
-            st.caption(f"Каждые 2 000 уровней героев приносят одну дополнительную душу. "
-                       f"До следующей такой души осталось уровней — {pretty(2000 - towards_next)}. "
-                       "[Руководство Playsaurus по Вознесению](https://blog.clickerheroes.com/when-to-ascend-in-clicker-heroes/)")
-        st.subheader("Реликвии")
-        if datetime.now(timezone.utc).timestamp() - observed > 120:
-            written_at = datetime.fromtimestamp(observed, ZoneInfo("Europe/Moscow"))
-            st.caption(f"Разбор по сохранению от {written_at:%d.%m.%Y %H:%M:%S} МСК.")
-        if action.kind == "transcend":
-            overview_note = relic_reset_detail(inventory, relic_plan, action.kind) or relic_plan.detail
-        else:
-            overview_note = relic_plan.detail
-        st.html(f'<p>{escape(overview_note)}</p>')
-        items = relic_items_html(inventory, relic_plan, transcend=action.kind == "transcend")
-        if items:
-            st.html(items)
-        for field, title, names in (("heroes", "Герои", GAME["heroes"]),
-                                     ("ancients", "Патриархи", ANCIENTS),
-                                     ("outsiders", "Чужаки", OUTSIDERS)):
-            st.subheader(title)
-            st.dataframe([{"Имя": names.get(k, names.get(int(k), f'ID {k}')),
-                           "Уровень": pretty(v["level"]),
-                           **({"Позолота": pretty(v["epicLevel"])} if field == "heroes" else {})}
-                          for k, v in sorted(state[field].items(), key=lambda item: int(item[0]))
-                          if field != "outsiders" or int(k) in OUTSIDERS or D(v["level"]) > 0],
-                         hide_index=True)
+        if journal.write_failed:
+            st.session_state.last_poll = None  # Retry the journal write at the next poll.
+    if overview.open:
+        with overview:
+            show_overview(observed, state, action, inventory, relic_plan)
     with timeline:
-        show_analytics(snapshots, events)
+        show_analytics(snapshots, events, visible=timeline.open)
     with calculators:
         st.session_state.setdefault("calculator_section", "Патриархи")
         section = st.segmented_control("Раздел калькулятора", ["Патриархи", "Чужаки", "Позолота"],
                                        key="calculator_section", required=True)
         if section == "Чужаки":
-            show_outsider_calculator(state)
+            show_outsider_calculator(state, visible=calculators.open)
         elif section == "Позолота":
-            show_gild_calculator(state, gilds)
+            if calculators.open:
+                show_gild_calculator(state, gilds)
         else:
-            show_ancient_calculator(state, action)
+            show_ancient_calculator(state, action, visible=calculators.open)
     with export:
+        if not export.open:
+            return
         report = json.dumps(game_report(snapshots, events, action=action, upgrade=upgrade, relic_plan=relic_plan),
                             ensure_ascii=False, separators=(",", ":"))
         st.download_button("Скачать отчёт JSON", report, "clicker-heroes-report.json", "application/json")
@@ -560,4 +601,6 @@ def dashboard(loaded_revision):
         st.code(report, language="json", wrap_lines=True, height=320)
 
 
-dashboard(dashboard_revision())
+save = poll_save(dashboard_revision())
+if save is not None:
+    dashboard(*save)
