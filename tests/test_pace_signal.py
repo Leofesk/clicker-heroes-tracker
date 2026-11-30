@@ -43,6 +43,15 @@ def test_income_panel_distinguishes_a_single_save_and_a_measured_zero():
     assert "+0 душ (0 %)" in last and ANCIENTS[5] in last
 
 
+def test_first_run_income_panel_tracks_boss_reward_and_zone_progress():
+    saves = run_history(offsets=range(0, 901, 60), run_number=0, ancients={})
+    before_boss = dict(saves[0][1], primalSouls="1", run_zone=100)
+    first = ascension_income_html(assess_ascension(before_boss, [(saves[0][0], before_boss)]))
+    assert "первобытного босса" in first
+    measured = ascension_income_html(assess_ascension(saves[-1][1], saves))
+    assert "Новых зон за окно — 0" in measured and ANCIENTS[5] not in measured
+
+
 def test_return_after_day_off_needs_fifteen_minutes_of_new_saves():
     saves = run_history(offsets=range(0, 901, 60))
     previous = assess_ascension(saves[-1][1], saves)

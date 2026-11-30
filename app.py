@@ -16,6 +16,7 @@ from clicker_heroes_tracker.math_game import ANCIENTS, GAME_DATA as GAME, OUTSID
 from clicker_heroes_tracker.outsider_checklist import outsider_plan_html
 from clicker_heroes_tracker.pace_panel import pace_html
 from clicker_heroes_tracker.purchase_plan import plan_purchases
+from clicker_heroes_tracker.recommendation_log import RecommendationJournal
 from clicker_heroes_tracker.relic_plan import plan_relics
 from clicker_heroes_tracker.relic_ui import relic_items_html
 from clicker_heroes_tracker.reports import LABELS, compare_current_run, event_rows, game_report, soul_scale, timeline_points
@@ -38,7 +39,8 @@ st.set_option("client.toolbarMode", "viewer")
 
 
 def release_tracker(resource):
-    resource[2].close()
+    for item in resource[2:]:
+        item.close()
 
 
 @st.cache_resource(on_release=release_tracker)
@@ -49,7 +51,7 @@ def open_tracker(path):
                         format="%(asctime)s %(levelname)s %(message)s", force=True)
     history = History(history_path_for_source(store, path))
     reader = SaveReader(path, history)
-    return history, reader, monitor(reader)
+    return history, reader, monitor(reader), RecommendationJournal(history.path, VERSION)
 
 
 def analytics_chart(points, axis, field, label, *, chronological=False):
@@ -322,7 +324,7 @@ def upgrade_note(upgrade):
 
 
 def show_recommendations(observed, state, events, snapshots, observation, ascension, action, gilds, upgrade,
-                         relic_plan, *, save_available):
+                         relic_plan, *, save_available, journal):
     checks = recommendation_checks(state, events, snapshots, action, observation=observation, ascension=ascension,
                                    relic_plan=relic_plan)
     checks = (*checks, hero_review(state, action), gilds)
@@ -339,7 +341,7 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
         overall = "unknown"
         title = "Ожидаем новое сохранение"
         reason = f"Последняя запись — {when}. После следующего автосохранения здесь появится актуальный совет."
-    elif action.kind == "ascend":
+    elif action.kind == "ascend" and not ascension.first_run:
         income = ascension.observation
         gain = (f"прибавилось всего {pretty(income.gained_souls)} душ" if income.gained_souls
                 else "награда осталась прежней")
@@ -354,13 +356,15 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
         state, ascension, style=status_style(overall), badge=status_badge(overall),
         status_label="" if overall == "ok" else STATUS[overall][1],
         title=title, reason=reason, pace=pace, upgrade=upgrade_note(upgrade), stale=stale))
+    journal.record(observed, state, action, observation, ascension, checks,
+                   title=title, reason=reason, status=overall, stale=stale)
     with st.expander(f"Советы по записи от {when}") if stale else st.container():
         if stale:
             st.write(f"Совет на момент записи — **{action.title}**. {action.reason}")
         if action.kind == "outsiders" and not stale:
             # These purchases use the current balance; the calculator models a full respec.
             st.write(" · ".join(f"{name} → {pretty(level)}" for name, level in action.upgrades))
-        if action.kind in {"ascend", "ancients"} and not stale:
+        if not stale and (action.kind == "ancients" or (action.kind == "ascend" and ascension.after_level is not None)):
             st.button("Открыть план патриархов", on_click=open_ancient_plan,
                       args=(ancient_budget_key(state),
                             "После Вознесения" if action.kind == "ascend" else "Сейчас"))
@@ -368,10 +372,16 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
             st.subheader("Рекомендации по сохранению")
         show_checks(sorted(checks, key=lambda c: (c.kind != action.kind, priority[c.status])), inventory, relic_plan)
     with st.expander("Как выбран совет · правила и источники"):
-        st.markdown("**Герой.** За 5 минут трекер проверяет пройденные зоны и награду. Если пройдено не больше "
+        if ascension.first_run:
+            st.markdown("**Первый забег после Преодоления.** В начале забега трекер сравнивает, сколько урона "
+                        "дадут доступные за текущее золото уровни героев. Для первого Вознесения он ждёт награды "
+                        "от первобытного босса после зоны 100 и проверяет доступность способности Аменхотепа. "
+                        "У рекорда забега за 15 минут активной игры должно прибавиться не больше одной зоны "
+                        "и не больше 1% награды. Покупки уровней входят в эти 15 минут.")
+        st.markdown("**Темп героя.** За 5 минут трекер проверяет пройденные зоны и награду. Если пройдено не больше "
                     "одной новой зоны и прибавилось не больше 1% награды, он ищет доступное усиление. "
                     "После повышения урона героя пятиминутный отсчёт начинается заново.")
-        st.markdown("**Вознесение.** За отдельные 15 минут трекер измеряет, сколько душ прибавилось к возможной награде. "
+        st.markdown("**Вознесение по Idle-плану в остальных забегах.** За отдельные 15 минут трекер измеряет, сколько душ прибавилось к возможной награде. "
                     "Он учитывает весь этот период, включая покупки уровней и переносы позолоты. Если прирост не превышает "
                     f"1% от награды в конце окна, трекер сравнивает целевые уровни патриарха «{ANCIENTS[5]}» на текущий баланс и на баланс "
                     "после сброса. Когда вторая цель минимум вдвое выше первой и способность Аменхотепа доступна, "
@@ -430,11 +440,11 @@ def dashboard(loaded_revision):
         return
 
     try:
-        history, reader, _ = open_tracker(path)
+        history, reader, _, journal = open_tracker(path)
         # A hot reload may leave the previous reader and worker in the resource cache.
         if type(reader) is not SaveReader:
             open_tracker.clear(path)
-            history, reader, _ = open_tracker(path)
+            history, reader, _, journal = open_tracker(path)
     except SAVE_ERRORS as error:
         refresh_status.caption(refresh_note)
         logging.warning("Ошибка открытия источника (%s)", type(error).__name__)
@@ -488,7 +498,7 @@ def dashboard(loaded_revision):
         key="tracker_tab", on_change="rerun")
     with advice:
         show_recommendations(observed, state, events, snapshots, observation, ascension, action, gilds, upgrade,
-                             relic_plan, save_available=save_available)
+                             relic_plan, save_available=save_available, journal=journal)
     with overview:
         metrics = [("Текущая зона", state["currentZoneHeight"]), ("Рекорд зоны", state["zone_record"]),
                    ("Души на балансе", state["heroSouls"]), ("Если вознестись сейчас", state["pending"]),

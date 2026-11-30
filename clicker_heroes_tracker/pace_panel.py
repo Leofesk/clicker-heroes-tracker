@@ -74,7 +74,16 @@ def ascension_income_html(assessment, *, pending=None, stale=False):
         delta = f"+{number(window.gained_souls)} душ"
         if window.samples[-1].pending:
             delta += f" ({assessment.growth_text})"
-    if assessment.current_level is None or assessment.after_level is None:
+    target_label = f"Целевой уровень · {ANCIENTS[5]}"
+    if assessment.first_run:
+        target_label = "Первое Вознесение"
+        if not assessment.first_boss_reward:
+            levels = "Цель — души от первобытного босса после зоны 100"
+        elif window.complete:
+            levels = f"Новых зон за окно — {window.gained_zones} (порог ≤ 1)"
+        else:
+            levels = "Сравниваем продвижение и прирост награды за 15 минут"
+    elif assessment.current_level is None or assessment.after_level is None:
         levels = "Нет расчёта для этого сохранения"
     else:
         levels = f"{number(assessment.current_level)} сейчас → {number(assessment.after_level)} после"
@@ -87,7 +96,7 @@ def ascension_income_html(assessment, *, pending=None, stale=False):
             f'<dl class="ch-income-data"><div class="ch-income-reward"><dt>Душ, если вознестись сейчас</dt>'
             f'<dd>{value}</dd></div><div><dt>Прирост награды</dt>'
             f'<dd class="{"ch-income-number" if window.elapsed else ""}">{escape(delta)}</dd></div>'
-            f'<div><dt>Целевой уровень · {escape(ANCIENTS[5])}</dt>'
+            f'<div><dt>{escape(target_label)}</dt>'
             f'<dd class="{"ch-income-number" if assessment.after_level is not None else ""}">{escape(levels)}</dd></div></dl>'
             f'<small class="ch-income-time">{escape(period)}</small>{pause}</section>')
 

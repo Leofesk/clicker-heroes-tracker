@@ -28,6 +28,51 @@ def test_hero_uses_gold_even_with_no_timing_samples():
     assert next_action(snapshots[-1][1], [], snapshots).kind == "hero"
 
 
+@pytest.mark.parametrize(("gold", "expected"), [("49", "farm"), ("50", "hero")])
+def test_first_idle_hero_hire_requires_the_available_gold(gold, expected):
+    heroes = {str(i): {"level": "0", "epicLevel": "0"} for i in range(1, 5)}
+    snapshots = run_history(run_number=0, gold=gold, heroes=heroes, can_ascend=False,
+                            zones=[0] * 6, rewards=[0] * 6)
+    state = snapshots[-1][1]
+    action = next_action(state, [], snapshots)
+    assert action.kind == expected
+    assert "Лесной кот" in action.title and "Лесной кот" in hero_review(state, action).detail
+
+
+def test_early_hero_plan_uses_available_levels_and_is_specific_to_first_run():
+    # The run's 11:23:10 snapshot had 2,339 gold and levels 1 on heroes 2–4.
+    heroes = {str(i): {"level": "1", "epicLevel": "0"} for i in range(1, 5)}
+    state = run_history(run_number=0, gold="2339", heroes=heroes)[0][1]
+    action = hero_upgrade(state)
+    assert action.upgrades == (("Иван, дебошир", 8),)
+    assert "2 315" in action.reason and hero_review(state, action).status == "recommended"
+    for changes in ({"run_number": 1}, {"run_number": None}, {"transcensions": 0}):
+        assert hero_upgrade({**state, **changes}) is None
+
+
+def test_first_run_uses_milestones_and_existing_gilds_to_compare_hero_damage():
+    state = run_history(run_number=0, gold="2.5e32", heroes={
+        "2": {"level": "200", "epicLevel": "0"}, "26": {"level": "158", "epicLevel": "0"},
+    })[0][1]
+    assert hero_upgrade(state).upgrades == (("Лесной кот", 1000),)
+    state["gold"] = "2339"
+    state["heroes"] = {"2": {"level": "1", "epicLevel": "5"}, "3": {"level": "1", "epicLevel": "0"}}
+    assert hero_upgrade(state).upgrades[0][0] == "Лесной кот"
+
+
+def test_first_run_saves_for_a_nearby_hire_and_restarts_pace_after_hiring():
+    heroes = {"2": {"level": "14"}, "3": {"level": "0"}}
+    state = run_history(run_number=0, gold="240", heroes=heroes)[-1][1]
+    action = hero_upgrade(state)
+    assert action.kind == "farm" and "Иван" in action.title and "собрать 10" in action.reason
+    snapshots = run_history(run_number=0, gold="0", heroes=heroes)
+    stamp, state = snapshots[-1]
+    after = {**state, "heroes": {**heroes, "3": {"level": "1"}}, "play_seconds": state["play_seconds"] + 30}
+    snapshots.append((stamp + 30, after))
+    assert observe_run(after, snapshots).elapsed == 0
+    assert observe_run(after, snapshots, income_only=True).elapsed >= 300
+
+
 def test_hero_purchase_restarts_the_stall_window():
     snapshots = samurai_run()
     stamp, before = snapshots[-1]

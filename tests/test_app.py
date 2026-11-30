@@ -31,17 +31,32 @@ def test_dashboard_refreshes_and_recovers_from_an_incomplete_save(tmp_path, monk
         assert all(b.label != "Обновить данные" for b in app.button)
         assert app.metric[0].value == "17"
 
+        journal = tmp_path / "data" / "history.recommendations.jsonl"
+        initial = json.loads(journal.read_text(encoding="utf-8"))
+        assert initial["zone"] == "17"
+        assert not initial["card"]["stale"]
+        assert any(initial["card"]["title"] in e.proto.body for e in app.get("html"))
+        assert initial["checks"] and "elapsed_s" in initial["income"]
+        app.run()
+        assert not app.exception
+        assert len(journal.read_text(encoding="utf-8").splitlines()) == 1
+
         source.write_bytes(b"{")
         app.run()
         assert not app.exception
         assert any("сейчас недоступно" in w.value for w in app.warning)
         assert any("Ожидаем новое сохранение" in e.proto.body for e in app.get("html"))
         assert app.metric[0].value == "17"
+        latest = json.loads(journal.read_text(encoding="utf-8").splitlines()[-1])
+        assert latest["observed"] == initial["observed"]
+        assert latest["card"]["stale"] and latest["card"]["title"] == "Ожидаем новое сохранение"
 
         save["currentZoneHeight"] = 18
         source.write_text(json.dumps(save), encoding="utf-8")
         app.run()
         assert not app.exception
         assert app.metric[0].value == "18"
+        latest = json.loads(journal.read_text(encoding="utf-8").splitlines()[-1])
+        assert latest["zone"] == "18" and not latest["card"]["stale"]
     finally:
         st.cache_resource.clear()
