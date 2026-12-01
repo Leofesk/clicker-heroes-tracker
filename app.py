@@ -408,6 +408,7 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
         if before_ascension:
             reason += " " + before_ascension
     pace = pace_html(observation, now,
+                     boss_hold_seconds=ascension.observation.boss_hold_seconds,
                      critical_stall=overall == "critical" and action.kind in {"ascend", "transcend"})
     st.html(decision_card_html(
         state, ascension, style=status_style(overall), badge=status_badge(overall),

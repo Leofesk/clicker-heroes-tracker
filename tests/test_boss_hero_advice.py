@@ -1,6 +1,7 @@
 import pytest
 
-from clicker_heroes_tracker.decisions import hero_review, next_action
+from clicker_heroes_tracker.decisions import assess_ascension, hero_review, next_action, observe_run, recommendation_checks
+from clicker_heroes_tracker.pace_panel import pace_html
 from .scenarios import run_history
 
 
@@ -47,3 +48,44 @@ def test_upgrading_the_carry_triggers_a_boss_retry_without_losing_the_reset_coun
 def test_saving_for_a_boss_requires_a_measured_stall_at_its_zone(changes):
     saves = boss_saves(**changes)
     assert not next_action(saves[-1][1], [], saves).upgrades
+
+
+def test_recent_advance_does_not_hide_late_game_boss_or_anticipate_ascension():
+    saves = boss_saves(offsets=range(0, 331, 30), zones=[4164, 4168, 4169, 4172] + [4174] * 8,
+                       gold="3.6139e289", heroes={"40": {"level": "1872"}},
+                       ancients={"5": {"level": "1"}})
+    saves[4][1]["currentZoneHeight"] = "4175"
+    first = next_action(saves[4][1], [], saves[:5])
+    assert "до проверки Вознесения" not in first.title
+    state = saves[-1][1]
+    ascension = assess_ascension(state, saves)
+    observation = observe_run(state, saves)
+    held = ascension.observation.boss_hold_seconds
+    assert observation.complete and observation.moving and held == 210
+    action = next_action(state, [], saves)
+    assert action.kind == "farm" and "4175" in action.title and "до проверки Вознесения 9:30" in action.title
+    assert "3 мин 30 с" in action.reason and "До решения о Вознесении" in action.reason
+    check = next(c for c in recommendation_checks(state, [], saves, action) if c.kind == "farm")
+    assert check.status == "recommended" and "4175" in check.detail
+    panel = pace_html(observation, saves[-1][0], boss_hold_seconds=held)
+    assert "Рекорд у босса без изменений" in panel and "Темп сохраняется" not in panel
+
+
+def test_boss_hold_survives_upgrade_but_ends_on_detour_or_new_record():
+    saves = boss_saves(offsets=range(0, 391, 30), zones=[4144] * 13 + [4151],
+                       gold="1e288", heroes={"40": {"level": "1798"}})
+    for _, state in saves[6:]:
+        state["heroes"] = {"40": {"level": "1804"}}
+    action = next_action(saves[10][1], [], saves[:11])
+    assert "4145" in action.title and "5 мин 0 с" in action.reason
+    assert assess_ascension(saves[-1][1], saves).observation.boss_hold_seconds == 0
+    saves[9][1]["currentZoneHeight"] = "3000"
+    assert assess_ascension(saves[10][1], saves[:11]).observation.boss_hold_seconds == 0
+
+
+def test_missing_selected_zone_breaks_boss_evidence_but_preserves_income():
+    saves = boss_saves()
+    del saves[-2][1]["currentZoneHeight"]
+    income = assess_ascension(saves[-1][1], saves).observation
+    assert income.elapsed == 300 and income.boss_hold_seconds == 0
+    assert observe_run(saves[-1][1], saves).elapsed == 0

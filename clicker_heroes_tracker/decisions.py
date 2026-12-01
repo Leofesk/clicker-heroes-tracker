@@ -252,14 +252,6 @@ def at_boss_wall(state, observation):
     return observation.stalled and at_boss_frontier(state)
 
 
-def frontier_age(observation, zone):
-    """Seconds since this frontier first appears in the uninterrupted window."""
-    for point in observation.samples:
-        if point.zone == zone:
-            return observation.samples[-1].stamp - point.stamp
-    return 0
-
-
 def _boss_hero_plan(state, income):
     """Choose the nearest damage milestone on the established hero route."""
     stage = _hero_stage(state)
@@ -302,7 +294,7 @@ def _boss_hero_plan(state, income):
     choice = ((name, D(target)),)
     price_note = (f"«{name}», уровень {current} → {target}. Для покупки нужно до {number(price)} золота, "
                   f"на балансе {number(gold)}.")
-    age = frontier_age(income, zone)
+    age = income.boss_hold_seconds
     if age:
         minutes, seconds = divmod(age, 60)
         price_note = f"Рекорд зоны {zone} держится как минимум {minutes} мин {seconds} с. " + price_note
@@ -373,6 +365,7 @@ class ObservationPoint:
     stamp: int
     zone: int
     pending: D
+    selected_zone: int | None = None
 
 
 @dataclass(frozen=True)
@@ -384,6 +377,22 @@ class RunObservation:
     @property
     def elapsed(self):
         return self.samples[-1].stamp - self.samples[0].stamp if self.samples else 0
+
+    @property
+    def boss_hold_seconds(self):
+        """Time witnessed at this boss or the zone immediately before it."""
+        if not self.samples:
+            return 0
+        last = self.samples[-1]
+        boss = last.zone + 1
+        if boss % 5:
+            return 0
+        first = last
+        for point in reversed(self.samples):
+            if point.zone != last.zone or point.selected_zone not in (last.zone, boss):
+                break
+            first = point
+        return last.stamp - first.stamp
 
     @property
     def complete(self):
@@ -469,9 +478,13 @@ def observe_run(state, snapshots, window=300, *, income_only=False, require_fron
             if old["ancients"] != later["ancients"] or old["outsiders"] != later["outsiders"] or _hero_changed(old, later):
                 reason = "Отсчёт начался заново после изменения уровней или позолоты."
                 break
+        selected_value = old.get("currentZoneHeight")
+        selected = int(D(selected_value)) if selected_value is not None else None
         if not income_only or require_frontier:
-            selected = int(D(old["currentZoneHeight"]))
-            if frontier is not None and selected + 1 < frontier:
+            if selected is None:
+                reason = "В сохранении отсутствует выбранная зона."
+                break
+            if selected + 1 < frontier:
                 reason = "Темп измеряется у рекорда забега. В сохранении выбрана более ранняя зона."
                 break
         try:
@@ -488,7 +501,7 @@ def observe_run(state, snapshots, window=300, *, income_only=False, require_fron
         if (later_play - old_play) * 5 < gap * 4:
             reason = "По игровому таймеру между сохранениями была пауза."
             break
-        points.append(ObservationPoint(stamp, frontier, pending))
+        points.append(ObservationPoint(stamp, frontier, pending, selected))
         if end - stamp >= window:
             break
         last_stamp, later = stamp, old
@@ -919,8 +932,7 @@ def next_action(state, events, snapshots, *, observation=None, ascension=None, r
                           f"Занято мест экипировки — {relics['equipped']} из {relics['capacity']}. "
                           f"В сумке {relics['bag']}. Откройте реликвии в игре и поставьте предмет в свободное место, "
                           "чтобы его бонус действовал в этом забеге.")
-    if (action.kind in {"farm", "hero"} and at_boss_frontier(state)
-            and (observation.stalled or frontier_age(ascension.observation, state["run_zone"]) >= observation.window)):
+    if action.kind in {"farm", "hero"} and ascension.observation.boss_hold_seconds:
         wait = ascension.wait_detail()
         if wait:
             return Action(action.kind, action.title, f"{action.reason} {wait}", action.upgrades)
@@ -997,15 +1009,24 @@ def _progression_action(state, events, *, observation, ascension):
         return Action("farm", title, ascension.reason())
     if boss_plan:
         return boss_plan
-    if (not observation.complete and at_boss_frontier(state)
-            and frontier_age(ascension.observation, zone) >= observation.window):
+    held = ascension.observation.boss_hold_seconds
+    if held:
+        minutes, seconds = divmod(held, 60)
+        reason = f"Рекорд держится на зоне {zone} не менее {minutes} мин {seconds} с."
         stage = _hero_stage(state)
-        if stage and D(state["heroes"].get(stage[1], {}).get("level", 0)) > 0:
+        if observation.elapsed < held and not observation.complete and stage and D(state["heroes"].get(stage[1], {}).get("level", 0)) > 0:
             level = number(state["heroes"][stage[1]]["level"])
             minutes, seconds = divmod(observation.elapsed, 60)
             return Action("farm", f"Повторите попытку на боссе зоны {zone + 1}",
-                          f"«{stage[2]}» уже на уровне {level}. Для оценки продвижения с текущей прокачкой "
+                          f"{reason} «{stage[2]}» уже на уровне {level}. Для оценки продвижения с текущей прокачкой "
                           f"собрано {minutes}:{seconds:02d} из {observation.window // 60}:00.")
+        if stage is None:
+            reason += " Для этой стадии у трекера пока нет расчёта следующего усиления героя."
+        wait = ascension.decision_wait_seconds
+        if wait:
+            minutes, seconds = divmod(wait, 60)
+            return Action("farm", f"У босса {zone + 1} · до проверки Вознесения {minutes}:{seconds:02d}", reason)
+        return Action("farm", f"Забег замедлился у босса зоны {zone + 1}", reason)
     title = ("Продолжайте текущий забег" if observation.moving else
              f"Продолжайте забег до босса зоны {(zone // 5 + 1) * 5}")
     reason = f"Пройдена зона {zone}."
@@ -1055,7 +1076,7 @@ def hero_review(state, action):
                     if hero_id == "7" else ""))
 
 
-def _farm_status(state, observation, action):
+def _farm_status(state, observation, action, boss_hold_seconds):
     progress = observation.progress
     if action.kind == "hero":
         detail = "После покупки уровней включите продвижение и попробуйте ближайшего босса."
@@ -1070,6 +1091,8 @@ def _farm_status(state, observation, action):
     current = int(D(state["currentZoneHeight"]))
     if current + 1 < zone:
         return "recommended", f"Вы на зоне {current}. Вернитесь к продвижению на зоне {zone + 1}."
+    if action.kind == "farm" and boss_hold_seconds:
+        return "recommended", action.title + "."
     if progress is None:
         if observation.moving:
             return "ok", "После последнего усиления или начала наблюдения уже виден прирост."
@@ -1244,7 +1267,7 @@ def recommendation_checks(state, events, snapshots, action, *, observation=None,
         label = "Реликвии" if relic_plan.status == "ok" else f"Реликвии · {relic_plan.title}"
         relic_check = Check("relics", label, relic_plan.status, relic_plan.detail)
     return (
-        Check("farm", "Фарм", *_farm_status(state, observation, action)),
+        Check("farm", "Фарм", *_farm_status(state, observation, action, ascension.observation.boss_hold_seconds)),
         Check("ancients", "Патриархи", *_ancient_status(state, action)),
         Check("ascend", ascension_label, ascension_status, ascension_detail),
         Check("transcend", "Преодоление", *_transcension_status(state, events, progress, action, urgency)),

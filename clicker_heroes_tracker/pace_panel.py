@@ -101,12 +101,15 @@ def ascension_income_html(assessment, *, pending=None, stale=False):
             f'<small class="ch-income-time">{escape(period)}</small>{pause}</section>')
 
 
-def pace_html(observation, now, *, critical_stall=False):
+def pace_html(observation, now, *, critical_stall=False, boss_hold_seconds=0):
     points = observation.samples
     elapsed = observation.elapsed
     if points and now - points[-1].stamp > 120:
         state, verdict, icon = "stale", "Пауза", "Ⅱ"
         hint = "Новых сохранений больше двух минут. На графиках последнее записанное окно."
+    elif boss_hold_seconds and not critical_stall:
+        state, verdict, icon = "slow", "Рекорд у босса без изменений", "↓"
+        hint = f"У текущего босса рекорд держится не менее {clock_text(boss_hold_seconds)}. Графики показывают всё окно."
     elif not observation.complete:
         state, verdict, icon = "waiting", "Собираем данные", '<span class="ch-clock"></span>'
         hint = "Для оценки нужны пять минут наблюдений у рекорда текущего забега."
