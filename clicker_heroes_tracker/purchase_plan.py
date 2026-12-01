@@ -2,7 +2,7 @@
 from dataclasses import dataclass, replace
 from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR, localcontext
 
-from .math_game import ANCIENTS, purchase_cost
+from .math_game import ANCIENTS, ancient_bulk_cost
 
 
 ORDER_NOTE = ("Сначала идут урон в простое и золото. Среди этих покупок первым указан патриарх, "
@@ -25,8 +25,19 @@ _EFFECTS = {
     18: (2, "Уменьшает запас здоровья боссов."),
     17: (2, "Даёт больше времени на победу над боссом."),
     16: (3, "Усиливает бонус душ героев к урону. Покупайте после остальных целей "
-                           "и остановитесь на указанном уровне."),
+            "и остановитесь на указанном уровне."),
 }
+
+
+def format_purchase_level(value):
+    """Preserve the exact level in a format accepted by the game's V dialog."""
+    value = D(value)
+    if value.adjusted() < 15:
+        return format(value, ".0f")
+    coefficient, exponent = format(value, "E").split("E")
+    if "." in coefficient:
+        coefficient = coefficient.rstrip("0").rstrip(".")
+    return f"{coefficient}e{int(exponent)}"
 
 
 @dataclass(frozen=True)
@@ -76,7 +87,7 @@ def plan_purchases(state, budget, plan):
                 continue
             target = D(target)
             add = max(D(0), target - current)
-            cost = (purchase_cost(kind, current, target) * discount).to_integral_value() if add else D(0)
+            cost = ancient_bulk_cost(kind, current, target, discount) if add else D(0)
             _, reason = _EFFECTS[kind]
             row = PurchaseRow(kind, ANCIENTS[kind], current, target, add, cost, reason)
             if add:

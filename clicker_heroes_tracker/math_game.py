@@ -50,6 +50,17 @@ def purchase_cost(kind, current, target):
     return added * (target + current + 1) / 2
 
 
+def minimum_ancient_purchase(current):
+    """Smallest level increment accepted by the Steam ancient purchase dialog."""
+    return D(1).scaleb(max(0, current.adjusted() - 4))
+
+
+def ancient_bulk_cost(kind, current, target, discount):
+    """Price a bulk purchase, rounding up once after the outsider discount."""
+    with localcontext(rounding=ROUND_CEILING):
+        return (purchase_cost(kind, current, target) * discount).to_integral_value()
+
+
 def idle_plan(levels, budget, chor, tp, zone):
     """Tune the core idle ancients together and reserve the Morgulis equivalent."""
     current = {int(k): D(v).to_integral_value(rounding="ROUND_FLOOR")
@@ -57,6 +68,7 @@ def idle_plan(levels, budget, chor, tp, zone):
     base = current.get(5, D(0))
     if not base:
         return {}, D(0), budget
+    minimums = {kind: minimum_ancient_purchase(existing) for kind, existing in current.items()}
     ratio = (1 + D(".007368").ln() / (15 * D(10).ln())).sqrt()
     with localcontext(rounding=ROUND_CEILING):
         discount = D(".95") ** chor
@@ -84,12 +96,12 @@ def idle_plan(levels, budget, chor, tp, zone):
                 if kind in (13, 21):
                     target = target - alpha.ln() * c / 2 if tp else level.ln() / D(2).ln()
                 target = min(D(cap), target)
-            target = max(existing, target.to_integral_value(rounding="ROUND_CEILING"))
-            targets[kind] = target
+            target = target.to_integral_value(rounding="ROUND_CEILING")
+            targets[kind] = target if target - existing >= minimums[kind] else existing
         # At astronomical balances a rounded-down total can approve unaffordable
         # levels. Price positive increments and round conservatively throughout.
         with localcontext(rounding=ROUND_CEILING):
-            cost = sum(((purchase_cost(k, current[k], target) * discount).to_integral_value()
+            cost = sum((ancient_bulk_cost(k, current[k], target, discount)
                         for k, target in targets.items() if target > current[k]), D(0))
             reserve = level * level if 16 not in current else D(0)
         return targets, cost, reserve

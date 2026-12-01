@@ -14,7 +14,7 @@ def test_future_checklist_shows_one_first_step_targets_costs_and_separate_comple
     assert html.count('class="ch-buy ch-buy-first"') == 1
     assert "Первая покупка после Вознесения" in html and "Первая покупка сейчас" not in html
     assert html.index("Досвидос") < html.index("Моргулис") < html.index("Либертас")
-    assert "20 → 150" in html and "+130 ур." in html and "11 115" in html
+    assert "20 → 150" in html and "V · 130 ур." in html and "11 115" in html
     assert '<details class="ch-buy-done">' in html and html.count("✓") == 1
     assert "16 000" in html and "4 485" in html
     assert "320 на балансе + 15 680 за Вознесение" in html
@@ -32,3 +32,13 @@ def test_exact_large_target_and_escaped_names_and_reasons():
     assert "<script>" not in html and "✓" not in html
     empty = ancient_purchases_html(replace(plan, purchases=()), after_ascension=True)
     assert "дополнительных покупок" in empty and "Первая покупка" not in empty and "✓" not in empty
+
+
+def test_scientific_display_keeps_the_exact_v_input():
+    row = PurchaseRow(16, "Моргулис", D(9_753_745_673), D(189_901_593_729), D(180_147_848_056),
+                      D(162_583_432_871), "После остальных.", 1)
+    plan = PurchasePlan((row,), (), D(162_583_470_643), row.cost, D(0), D(37_772))
+    html = ancient_purchases_html(plan, after_ascension=False, scientific=True)
+    assert "9.7537e9 → 1.899e11" in html
+    assert "1.6258e11" in html and "3.7772e4" in html
+    assert "1.8015e11 ур. · V <code>180147848056</code>" in html

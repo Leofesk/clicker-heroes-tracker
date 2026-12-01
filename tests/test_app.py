@@ -42,6 +42,13 @@ def test_dashboard_refreshes_and_recovers_from_an_incomplete_save(tmp_path, monk
         assert not app.exception
         assert len(journal.read_text(encoding="utf-8").splitlines()) == 1
 
+        app.session_state.tracker_tab = "Калькуляторы"
+        app.run()
+        notation = app.toggle(key="ancient_scientific_notation")
+        assert not notation.value
+        notation.set_value(True).run()
+        assert app.toggle(key="ancient_scientific_notation").value
+
         app.session_state.tracker_tab = "Обзор"
         app.run()
         assert app.metric[0].value == "17"

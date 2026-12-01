@@ -255,6 +255,10 @@ def show_ancient_calculator(state, action, *, visible):
         st.session_state[budget_key] = "После Вознесения" if action.kind == "ascend" else "Сейчас"
     mode = st.radio("Когда покупать уровни", ["Сейчас", "После Вознесения"],
                     index=None, key=budget_key, horizontal=True)
+    scientific = st.toggle("Экспоненциальная запись (1.23e6)",
+                           value=st.session_state.get("ancient_scientific_preference", False),
+                           key="ancient_scientific_notation")
+    st.session_state.ancient_scientific_preference = scientific
     if not visible:
         return
     future = mode == "После Вознесения"
@@ -265,8 +269,9 @@ def show_ancient_calculator(state, action, *, visible):
         st.write(f"Для расчёта нужен патриарх «{ANCIENTS[5]}» — он повышает урон в простое.")
     else:
         plan = plan_purchases(state, budget, result)
+        st.caption("Зажмите V при нажатии кнопки повышения уровня и введите указанное количество уровней.")
         st.html(CALCULATOR_STYLE + ancient_purchases_html(
-            plan, after_ascension=future, budget_parts=(balance, D(state["pending"]))))
+            plan, after_ascension=future, budget_parts=(balance, D(state["pending"])), scientific=scientific))
         with st.expander("Когда работают бонусы Idle"):
             st.markdown(f"{ANCIENTS[5]} повышает урон героев, а {ANCIENTS[4]} увеличивает добычу золота в режиме Idle. "
                         "Для такого забега снимите автокликер с монстра и дайте героям атаковать самостоятельно. "

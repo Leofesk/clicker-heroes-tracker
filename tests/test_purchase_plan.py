@@ -64,3 +64,18 @@ def test_no_siyalatas_has_no_plan_or_completed_targets():
     result = plan_purchases(state, budget, plan_ancients(state, budget))
     assert result.purchases == result.completed == ()
     assert result.remaining == result.reserve == budget and result.spent == 0
+
+
+@pytest.mark.parametrize("balance", [7_120_628, 9_024_999, 9_025_000])
+def test_steam_morgulis_purchase_requires_a_full_minimum_batch(balance):
+    # At exponent 11, Steam rejects quantities below 10,000,000 even via V.
+    # The next valid square target is exactly one minimum batch away.
+    target = 400_000**2
+    state = state_with({5: 500_000, 16: target - 10_000_000})
+    result = plan_purchases(state, balance, plan_ancients(state, balance))
+    if balance < 9_025_000:
+        assert not result.purchases
+    else:
+        assert [(row.id, row.add, row.target, row.cost) for row in result.purchases] == [
+            (16, 10_000_000, target, 9_025_000),
+        ]

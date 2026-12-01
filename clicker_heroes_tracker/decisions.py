@@ -6,7 +6,7 @@ from itertools import groupby
 from operator import itemgetter
 
 from .math_game import ANCIENTS, GAME_DATA, OUTSIDERS, affordable, idle_plan, outsider_cost, outsider_plan
-from .purchase_plan import plan_purchases
+from .purchase_plan import format_purchase_level, plan_purchases
 from .relic_plan import plan_relics
 
 
@@ -838,9 +838,10 @@ def _progression_action(state, events, *, observation, ascension):
     if ancient_plan[1] > 0:
         purchases = plan_purchases(state, balance, ancient_plan).purchases
         first = purchases[0]
-        return Action("ancients", f"Поднимите уровень патриарха «{first.name}» до {number(first.target)}",
-                      f"Сейчас уровень {number(first.current)}. Добавьте {number(first.add)} ур. "
-                      f"за {number(first.cost)} душ. {first.reason}",
+        return Action("ancients",
+                      f"Поднимите уровень патриарха «{first.name}» до {format_purchase_level(first.target)}",
+                      f"Зажмите V, нажмите кнопку повышения уровня и введите {format_purchase_level(first.add)}. "
+                      f"Покупка стоит {format_purchase_level(first.cost)} душ. {first.reason}",
                       tuple((row.name, row.target) for row in purchases))
 
     current = int(D(state["currentZoneHeight"]))
@@ -963,7 +964,6 @@ def _ancient_status(state, action):
     if action.kind == "outsiders" and balance > 0:
         # The next outsider purchase can change the price of ancient levels.
         return "unknown", "Пересчитаем доступные уровни после прокачки чужаков."
-    # next_action already checked affordable levels before selecting farm.
     return "ok", (f"{ANCIENTS[5]} — уровень {number(ancient['level'])}. На балансе {number(balance)} "
                   "душ. Дополнительных покупок по текущему Idle-плану нет.")
 

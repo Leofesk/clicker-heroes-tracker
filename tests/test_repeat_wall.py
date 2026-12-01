@@ -11,6 +11,23 @@ def action(saves):
     return next_action(saves[-1][1], [], saves)
 
 
+@pytest.mark.parametrize(("balance", "morgulis", "kind", "status"), [
+    ("162583470643", "9753745673", "ancients", "recommended"),
+    ("7120628", "189893745673", "farm", "ok"),
+])
+def test_morgulis_advice_stops_after_the_main_post_ascension_purchase(balance, morgulis, kind, status):
+    saves = run_history(offsets=[0], heroSouls=balance, ancients={
+        "5": {"level": "448838"}, "16": {"level": morgulis},
+    }, outsiders={"2": {"level": "2"}})
+    state = saves[-1][1]
+    advice = action(saves)
+    assert advice.kind == kind
+    if kind == "ancients":
+        assert "введите 180147848056" in advice.reason
+    check = next(c for c in recommendation_checks(state, [], saves, advice) if c.kind == "ancients")
+    assert check.status == status
+
+
 def test_income_decision_crosses_purchases_and_zone_progress_before_another_hero_upgrade():
     saves = upgraded_run(offsets=range(0, 901, 60), reward=1800000)
     for index, (_, state) in enumerate(saves):
