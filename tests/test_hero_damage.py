@@ -97,3 +97,24 @@ def test_low_level_owned_hero_does_not_get_credit_for_unpurchased_skills():
     assert choice.title == "Поднимите уровень героя «Терра» до 32" and choice.upgrades == (("Терра", 32),)
     assert "9 → 32 за 9.8240e71" in choice.reason
     assert "общего автоурона — ×3.56." in choice.reason  # 32/9, without buying the level 10 and 25 skills
+
+
+def test_discounted_hire_with_no_existing_auto_damage():
+    heroes = {"1": {"level": "150"}, "28": {"level": "0", "upgradeDamageMultiplier": "1"}}
+    state = run_history(gold="9.51e54", heroes=heroes, ancients={"11": {"level": "5"}})[0][1]
+    assert hero_upgrade(state) is None
+    state["gold"] = "9.52e54"
+    choice = hero_upgrade(state)
+    assert choice.upgrades == (("Атлас", 1),) and "9.5123e54" in choice.reason
+    assert "начнёт наносить урон" in choice.reason and "×" not in choice.reason
+
+
+def test_wepwawet_can_buy_the_level_that_unlocks_his_separate_betty_skill():
+    heroes = {"39": {"level": "200", "epicLevel": "0"}, "40": {"level": "1499", "epicLevel": "0"}}
+    saves = run_history(zones=[3504] * 6, gold="9e279", heroes=heroes)
+    state = saves[-1][1]
+    choice = next_action(state, [], saves)
+    assert choice.upgrades == (("Упуаут", 1500),)
+    assert "×4" in choice.reason and "Гог" in choice.reason
+    heroes["40"]["level"] = "1500"
+    assert hero_upgrade(state) is None

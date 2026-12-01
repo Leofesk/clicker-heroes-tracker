@@ -176,9 +176,9 @@ def _compare_hero_purchases(state, route_id, *, hire_only=False, waiting=False):
             continue
         current = int(D(entry["level"]))
         # Even with maximum Dogcog discount level 10000 costs more than the
-        # route's upper limit of 1e280 gold. Wepwawet's level-1500 skill
-        # starts the Betty rotation, which this comparison does not model.
-        limit = 1499 if key == "40" else 10000
+        # route's upper limit of 1e280 gold. End at Wepwawet's level-1500
+        # unlock; buying its separate skill starts the Betty rotation.
+        limit = 1500 if key == "40" else 10000
         if current >= limit or _hero_levels_cost(key, current, current + 1, factor) > gold:
             continue
         levels = range(current + 1, limit + 1)
