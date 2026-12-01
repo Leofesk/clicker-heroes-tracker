@@ -823,6 +823,23 @@ class AscensionAssessment:
             return "< 0,01 %"
         return pct + " %"
 
+    def resumed_progress_note(self):
+        if self.first_run or not self.ready:
+            return ""
+        points = self.observation.samples
+        latest = points[-1]
+        # Use the uninterrupted income window: buying levels at a wall does
+        # not invalidate the earlier observations of the same frontier.
+        for zone, group in groupby(points, key=lambda point: point.zone):
+            plateau = list(group)
+            last = plateau[-1]
+            held = last.stamp - plateau[0].stamp
+            if latest.zone > zone and latest.stamp - last.stamp <= 120 and held >= 300:
+                minutes, seconds = divmod(held, 60)
+                return (f"Продвижение возобновилось. Рекорд держался не менее {minutes} мин {seconds} с, "
+                        f"затем вырос с {zone} до {latest.zone} (+{latest.zone - zone}).")
+        return ""
+
     def reason(self):
         obs = self.observation
         minutes, seconds = divmod(obs.elapsed, 60)
@@ -832,8 +849,9 @@ class AscensionAssessment:
                   f"Прирост — {number(obs.gained_souls)} душ ({self.growth_text} от конечной награды, порог 1 %).")
         if self.first_run:
             return income + " После первого Вознесения эти души можно потратить на призыв и прокачку патриархов."
-        return (income + f" По Idle-плану целевой уровень патриарха «{ANCIENTS[5]}» на текущий баланс — "
-                f"{number(self.current_level)}, после Вознесения — {number(self.after_level)}.")
+        detail = (income + f" По Idle-плану целевой уровень патриарха «{ANCIENTS[5]}» на текущий баланс — "
+                  f"{number(self.current_level)}, после Вознесения — {number(self.after_level)}.")
+        return " ".join(filter(None, (detail, self.resumed_progress_note())))
 
 
 def assess_ascension(state, snapshots):

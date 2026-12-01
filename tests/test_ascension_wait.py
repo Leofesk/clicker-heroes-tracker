@@ -41,3 +41,18 @@ def test_countdown_uses_exact_one_percent_boundary_for_large_payouts():
         (90, "100000000000000000000000000000000")))
     assessment = AscensionAssessment(RunObservation(points, 900, ""), D(1), D(3), True)
     assert assessment.decision_wait_seconds == 857
+
+
+def test_reset_advice_reports_recent_movement_after_a_confirmed_wall():
+    saves = run_history(offsets=range(0, 1081, 60), zones=[3574] * 15 + [3578, 3584, 3584, 3584])
+    def assessment(count):
+        return assess_ascension(saves[count - 1][1], saves[:count])
+
+    assert assessment(16).ready
+    assert "3574 до 3578 (+4)" in assessment(16).reason()
+    assert "3574 до 3584 (+10)" in assessment(17).resumed_progress_note()
+    assert not assessment(15).resumed_progress_note()
+    assert not assessment(19).resumed_progress_note()
+    moving = run_history(offsets=range(0, 901, 60), zones=range(500, 516))
+    steady = assess_ascension(moving[-1][1], moving)
+    assert steady.ready and not steady.resumed_progress_note()

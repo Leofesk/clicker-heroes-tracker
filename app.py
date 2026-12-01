@@ -401,6 +401,9 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
                 else "награда осталась прежней")
         reason = (f"За {duration(income.elapsed)} {gain}. Заберите души и поднимите "
                   f"уровень патриарха «{ANCIENTS[5]}» до {pretty(ascension.after_level)} по Idle-плану.")
+        progress_note = ascension.resumed_progress_note()
+        if progress_note:
+            reason += " " + progress_note
         before_ascension = relic_reset_detail(inventory, relic_plan, action.kind)
         if before_ascension:
             reason += " " + before_ascension
