@@ -311,7 +311,7 @@ def show_gild_calculator(state, gilds):
     target = gild_target(state, GAME)
     if target:
         hero, required, level, moved = target
-        st.caption(f"Цель для позолоты при текущем запасе золота — герой «{hero}», уровень {pretty(required)}. "
+        st.caption(f"Цель для позолоты с учётом уровней героев и золота — герой «{hero}», ориентир {pretty(required)}. "
                    f"Сейчас уровень {pretty(level)}, позолот у других героев — {pretty(moved)}.")
     st.write(gilds.detail)
     with st.expander("Как читать числа вида 1e35"):
@@ -348,7 +348,7 @@ def show_checks(checks, inventory, relic_plan):
     rows = []
     for check in checks:
         attention = check.status != "ok"
-        detail = f"<p>{escape(check.detail)}</p>" if attention else ""
+        detail = f"<p>{escape(check.detail)}</p>" if attention or check.kind == "gilds" else ""
         if attention and check.kind == "relics":
             detail += relic_items_html(inventory, relic_plan, fold=True)
         hint = f'<small aria-hidden="true">{STATUS["unknown"][1]}</small>' if check.status == "unknown" else ""

@@ -46,7 +46,7 @@ class RecommendationJournal(RotatingFileHandler):
                        "upgrades": [[name, str(level)] for name, level in action.upgrades]},
             "card": {"status": status, "title": title, "reason": reason, "stale": stale},
             "checks": [{"kind": c.kind, "status": c.status, "label": c.label,
-                        **({"detail": c.detail} if c.status != "ok" else {})} for c in checks],
+                        **({"detail": c.detail} if c.status != "ok" or c.kind == "gilds" else {})} for c in checks],
         }
         # The cached tracker is shared by browser tabs. Keep the comparison and write together.
         with self.lock:

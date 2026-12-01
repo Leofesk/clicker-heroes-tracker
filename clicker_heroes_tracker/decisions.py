@@ -5,6 +5,7 @@ from decimal import Decimal as D, InvalidOperation, localcontext
 from itertools import groupby
 from operator import itemgetter
 
+from .gild_plan import TRANSFER_PRICE, best_gild_transfer
 from .hero_damage import (BASE_DAMAGE, EARLY_HIRE_COSTS, HERO_PRICES, effective_ancient_level,
                           normalized_hero_damage, normalized_team_damage, supports_damage_comparison)
 from .math_game import ANCIENTS, GAME_DATA, OUTSIDERS, affordable, idle_plan, outsider_cost, outsider_plan
@@ -336,7 +337,7 @@ def _hero_changed(old, later):
         # Near a stage transition either carry can still supply the damage.
         # Keep the conservative reset until the chart identifies an owned hero.
         for snapshot in (old, later):
-            row = _gild_row(snapshot, GAME_DATA)
+            row = _gild_purchase_row(snapshot, GAME_DATA)
             if not row or D(snapshot["heroes"].get(row[0], {}).get("level", 0)) <= 0 or row[0] in changed_gilds:
                 return True
     return False
@@ -548,10 +549,31 @@ def _gild_row(state, game):
     return row
 
 
-def gild_target(state, game):
+def _gild_purchase_row(state, game):
+    """Among developed carries on the supported route, prefer the larger gain per gild."""
     row = _gild_row(state, game)
+    if not row or int(row[2]) >= 280 or not supports_damage_comparison(state):
+        return row
+    available = []
+    for candidate in game["gilds"]:
+        hero_id, levels, threshold = candidate
+        if int(threshold) >= 280:
+            break
+        required = D(levels.split("-")[0].replace(",", ""))
+        if D(state["heroes"].get(hero_id, {}).get("level", 0)) >= required:
+            available.append(candidate)
+    # Gilds multiply ungilded DPS by the same increment on every hero.
+    return max(available, key=lambda r: normalized_hero_damage(state, r[0], gilds=0), default=row)
+
+
+def gild_target(state, game):
+    row = _gild_purchase_row(state, game)
     if not row:
         return None
+    return _gild_target_levels(state, game, row)
+
+
+def _gild_target_levels(state, game, row):
     hero_id, levels, _ = row
     entry = state["heroes"].get(hero_id, {})
     count = sum(D(h["epicLevel"]) for h in state["heroes"].values()) - D(entry.get("epicLevel", 0))
@@ -562,10 +584,10 @@ def gild_review(state, game, action, *, observation=None):
     label = "Позолота"
     if not state["transcensions"]:
         return Check("gilds", label, "ok", "До первого Преодоления оставьте позолоту у текущих героев.")
-    target = gild_target(state, game)
-    if not target:
+    row = _gild_purchase_row(state, game)
+    if not row:
         return Check("gilds", label, "ok", "До первого перехода по таблице позолоты выгоднее сохранить души.")
-    hero, required, level, count = target
+    hero, required, level, count = _gild_target_levels(state, game, row)
     if count == 0:
         return Check("gilds", label, "ok", f"Для переноса на героя «{hero}» нет позолот у других героев.")
     if level < required:
@@ -578,15 +600,58 @@ def gild_review(state, game, action, *, observation=None):
     # not afford any upgrades and consequently returned a zero reserve.
     if D(state["ancients"].get("16", {}).get("level", 0)) == 0:
         reserve = max(reserve, D(state["ancients"].get("5", {}).get("level", 0)) ** 2)
-    cost = count * 80
-    if balance < spent + reserve + cost:
-        return Check("gilds", label, "ok", f"Отложите перенос на героя «{hero}». Для него нужно {number(cost)} свободных душ.")
+    free = max(D(0), balance - spent - reserve)
+    affordable = int(count) if free >= count * TRANSFER_PRICE else int(free) // TRANSFER_PRICE
+    budget = (f"После покупок патриархов и резерва доступно {number(free)} душ. "
+              f"По {TRANSFER_PRICE} душ за штуку хватит на {number(affordable)} из {number(count)} позолот.")
+    if not affordable:
+        return Check("gilds", label, "ok", f"Отложите перенос на героя «{hero}». {budget}")
     if observation is None or not observation.complete:
-        return Check("gilds", label, "unknown", "Сохраните души до оценки темпа по пяти минутам наблюдений.")
-    if not observation.stalled or (action and action.kind in {"hero", "outsiders"}):
-        return Check("gilds", label, "ok", "Оставьте позолоту на месте. Проверьте перенос при подтверждённом замедлении после прокачки.")
-    return Check("gilds", label, "recommended",
-                 f"Перенесите позолоту на героя «{hero}». Перенос {number(count)} шт. обойдётся в {number(cost)} душ героев.")
+        return Check("gilds", label, "unknown", f"{budget} Для оценки замедления нужны пять минут наблюдений.")
+    compare_hero = action is not None and action.kind == "hero"
+    if (not observation.stalled or (action and action.kind == "outsiders")
+            or (compare_hero and not at_boss_frontier(state))):
+        return Check("gilds", label, "ok", f"{budget} Проверьте перенос при подтверждённом замедлении после прокачки.")
+    estimate = best_gild_transfer(state, row[0], affordable)
+    if estimate is None:
+        if compare_hero:
+            return Check("gilds", label, "ok", f"{budget} Сначала купите уровни героя. Для этой стадии "
+                         "нет проверенного сравнения покупок по урону.")
+        if affordable < count or int(row[2]) < 265 or supports_damage_comparison(state):
+            return Check("gilds", label, "unknown", f"{budget} Для расчёта выгоды переноса недостаточно данных об уроне.")
+        qty = affordable
+        explanation = "Полный перенос выбран по таблице позолоты для поздней стадии. Прогноз изменения урона недоступен."
+    else:
+        qty, ratio = estimate
+        if qty and compare_hero:
+            if len(action.upgrades) != 1:
+                return Check("gilds", label, "ok", f"{budget} Сначала выполните рекомендацию по героям.")
+            name, target_level = action.upgrades[0]
+            hero_id = next((key for key, title in game["heroes"].items() if title == name), None)
+            if hero_id is None:
+                return Check("gilds", label, "unknown", f"{budget} Не удалось сопоставить урон выбранного героя.")
+            team = normalized_team_damage(state)
+            gain = normalized_hero_damage(state, hero_id, level=target_level) - normalized_hero_damage(state, hero_id)
+            if team <= 0 or ratio <= 1 + gain / team:
+                return Check("gilds", label, "ok", f"{budget} Покупка уровней героя «{name}» за золото "
+                             "даёт команде не меньший расчётный прирост автоатаки.")
+        increase = (ratio - 1) * 100
+        percent = number(increase).replace(".", ",") if increase >= D(".01") else "< 0,01"
+        explanation = (f"Расчётный прирост автоатаки команды — {percent} %. Оценка учитывает потерю бонуса "
+                       "от потраченных душ и вариант, при котором сильнейшие герои отдают позолоту первыми.")
+        if qty and "upgradeDamageMultiplier" not in state["heroes"][row[0]]:
+            explanation += f" В этом снимке личные улучшения героя «{hero}» оценены по нижней границе."
+    if not qty:
+        return Check("gilds", label, "ok", f"{budget} С учётом потери душ и позолоты у других героев "
+                     f"расчёт не подтверждает рост урона от переноса на героя «{hero}».")
+    partial = qty < count
+    if partial and not at_boss_wall(state, observation):
+        return Check("gilds", label, "ok", f"{budget} Частичный перенос стоит проверить при остановке у босса.")
+    cost = qty * TRANSFER_PRICE
+    title = ("Перенесите часть позолоты" if partial else "Перенесите всю позолоту") + f" на героя «{hero}»"
+    return Check("gilds", title, "recommended",
+                 f"Перенесите {number(qty)} из {number(count)} шт. по {TRANSFER_PRICE} душ за штуку. "
+                 f"Стоимость — {number(cost)} душ, остаток на балансе — {number(balance - cost)}. {explanation}")
 
 
 @dataclass(frozen=True)
@@ -883,12 +948,12 @@ def _progression_action(state, events, *, observation, ascension):
     boss_plan = _boss_hero_plan(state, ascension.observation) if at_boss_wall(state, observation) else None
     hero = boss_plan or hero_upgrade(state, stalled=stalled)
     # Spending souls or unlocking Ascension can take priority while saving gold.
+    if stalled and (at_boss_frontier(state) or hero is None):
+        gilds = gild_review(state, GAME_DATA, hero, observation=observation)
+        if gilds.status == "recommended":
+            return Action("gilds", gilds.label, gilds.detail)
     if hero and (boss_plan is None or hero.kind == "hero"):
         return hero
-    if stalled:
-        gilds = gild_review(state, GAME_DATA, None, observation=observation)
-        if gilds.status == "recommended":
-            return Action("gilds", "Перенесите позолоту", gilds.detail)
     ancient_plan = plan_ancients(state, balance)
     if ancient_plan[1] > 0:
         purchases = plan_purchases(state, balance, ancient_plan).purchases
