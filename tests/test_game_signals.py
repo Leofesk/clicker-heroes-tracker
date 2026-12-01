@@ -147,3 +147,22 @@ def test_huge_threshold_stays_compact(save):
 def test_ascension_only_charges_missing_prerequisites(save, purchased, gold, expected):
     save.update(upgrades={purchased: True}, gold=gold)
     assert read_state(save)["can_ascend"] is expected
+
+
+@pytest.mark.parametrize(("rerolls", "banked", "reward", "gap"), [
+    ("0", 1, 1, "91"),  # 160 banked + 1 pending; next threshold is 252.
+    ("839", 4, 5, "585"),  # 999 banked + 1 pending reaches 1000.
+    ("840", 5, 5, "584"),
+])
+def test_transcension_adds_spent_reroll_souls_once(save, rerolls, banked, reward, gap):
+    save["ancients"]["rerollSoulsSpent"] = rerolls
+    save["primalSouls"] = 0
+    state = read_state(save)
+    assert (state["as_banked"], state["as_now"], state["as_next_hs"]) == (banked, reward, gap)
+
+
+@pytest.mark.parametrize("rerolls", [None, "-1", "NaN", "Infinity"])
+def test_invalid_reroll_counter_cannot_make_a_transcension_forecast(save, rerolls):
+    save["ancients"]["rerollSoulsSpent"] = rerolls
+    state = read_state(save)
+    assert state["as_banked"] is state["as_now"] is state["as_next_hs"] is None

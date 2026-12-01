@@ -153,7 +153,12 @@ def _transcension_rewards(data, pending):
     # 1.0e10 transcendence performs an ascension and includes pending HS.
     held = _nonnegative(data.get("heroSouls"))
     if held is not None:
-        holdings = [sacrificed, held]
+        # Steam's GetTotalHeroSoulsSpent includes rerolls once, alongside the
+        # investments recorded per ancient. Older saves can omit the counter.
+        rerolls = _nonnegative(data["ancients"].get("rerollSoulsSpent", 0))
+        if rerolls is None:
+            return rewards
+        holdings = [sacrificed, held, rerolls]
         for ancient in data["ancients"]["ancients"].values():
             spent = _nonnegative(ancient.get("spentHeroSouls"))
             if spent is None:
