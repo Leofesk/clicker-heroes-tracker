@@ -72,6 +72,19 @@ def _hero_levels_cost(hero_id, current, target, price_factor):
             / D(".07") * price_factor).to_integral_value(rounding="ROUND_FLOOR")
 
 
+def _hero_purchase_title(name, current, target):
+    if current:
+        return f"Поднимите уровень героя «{name}» до {target}"
+    return f"Наймите героя «{name}»" + (f" и поднимите его до уровня {target}" if target > 1 else "")
+
+
+def _hero_skill_detail(heroes):
+    if any("upgradeDamageMultiplier" not in entry for key, entry in heroes.items()
+           if key in HERO_PRICES and D(entry["level"]) > 0):
+        return "Личные улучшения оценены по текущим уровням героев."
+    return "Учтены уже купленные личные улучшения и текущая позолота."
+
+
 def _early_damage_levels(level):
     milestones = max(0, level // 25 - 7)
     thousands = level // 1000
@@ -145,43 +158,55 @@ def _first_run_hero(state):
     hero_id, level, target = best
     name = GAME_DATA["heroes"][hero_id]
     price = _hero_levels_cost(hero_id, level, target, price_factor)
-    if level:
-        title = f"Поднимите уровень героя «{name}» до {target}"
-    else:
-        title = f"Наймите героя «{name}»" + (f" и поднимите его до уровня {target}" if target > 1 else "")
+    title = _hero_purchase_title(name, level, target)
     return Action("hero", title, f"Уровень {level} → {target}. Нужно до {number(price)} золота, у вас {number(gold)}. "
                   "Расчёт прибавки к автоатаке учитывает базовый урон героя, множители уровней и позолоту.",
                   ((name, D(target)),))
 
 
-def _compare_hero_purchases(state, route_id):
-    """Compare the route hero with already developed damage heroes on the same budget."""
+def _compare_hero_purchases(state, route_id, *, hire_only=False, waiting=False):
+    """Compare every represented auto-attacker on the same gold budget."""
     heroes = state["heroes"]
     if not supports_damage_comparison(state):
         return None
-    last_id = max(27, int(route_id))
-    candidates = [key for key, entry in heroes.items() if key in HERO_PRICES and int(key) <= last_id
-                  and (key == route_id or D(entry["level"]) >= 200)]
-    if len(candidates) < 2:
-        return None
     gold, factor = D(state["gold"]), _hero_price_factor(state)
     options = []
-    for key in candidates:
-        current = int(D(heroes[key]["level"]))
+    for key, entry in heroes.items():
+        if key not in HERO_PRICES:
+            continue
+        current = int(D(entry["level"]))
         # Even with maximum Dogcog discount level 10000 costs more than the
-        # route's upper limit of 1e280 gold. Price the whole affordable purchase.
-        levels = range(current + 1, 10001)
+        # route's upper limit of 1e280 gold. Wepwawet's level-1500 skill
+        # starts the Betty rotation, which this comparison does not model.
+        limit = 1499 if key == "40" else 10000
+        if current >= limit or _hero_levels_cost(key, current, current + 1, factor) > gold:
+            continue
+        levels = range(current + 1, limit + 1)
         target = current + bisect_right(levels, gold, key=lambda end: _hero_levels_cost(key, current, end, factor))
         gain = normalized_hero_damage(state, key, target) - normalized_hero_damage(state, key)
         options.append((gain, key, current, target))
+    if not options:
+        return None
     options.sort(key=lambda option: option[0], reverse=True)
     best_gain, key, current, target = options[0]
-    if best_gain <= 0 or all(start // 25 == end // 25 for _, _, start, end in options):
+    if best_gain <= 0 or (hire_only and current):
         return None
-    second_gain, other, _, other_level = options[1]
+    if not current and (hire_only or waiting):
+        # While saving for a route milestone, interrupt only for a hire
+        # worth at least the carry's next single level.
+        carry_level = int(D(heroes.get(route_id, {}).get("level", 0)))
+        if carry_level:
+            next_gain = (normalized_hero_damage(state, route_id, carry_level + 1)
+                         - normalized_hero_damage(state, route_id))
+            if best_gain < next_gain:
+                return None
+    if current and len(options) == 1 and key == route_id:
+        # Preserve the route milestone and its savings/retry policy when
+        # there is no other purchase to compare.
+        return None
+    if current and all(end < 200 or start // 25 == end // 25 for _, _, start, end in options):
+        return None
     total = normalized_team_damage(state)
-    if not total:
-        return None
 
     def damage_gain(gain):
         fraction = gain / total
@@ -191,16 +216,18 @@ def _compare_hero_purchases(state, route_id):
 
     name = GAME_DATA["heroes"][key]
     cost = _hero_levels_cost(key, current, target, factor)
-    title = (f"Поднимите уровень героя «{name}» до {target}" if current else
-             f"Наймите героя «{name}» и поднимите его до уровня {target}")
-    detail = (f"Уровень {current} → {target} за {number(cost)} золота. На балансе {number(gold)}. "
-              f"Оценка изменения общего автоурона — {damage_gain(best_gain)}. "
-              f"Следующий по урону вариант на тот же баланс — «{GAME_DATA['heroes'][other]}», "
-              f"уровень {other_level} ({damage_gain(second_gain)}). ")
-    if any("upgradeDamageMultiplier" not in entry for entry in heroes.values() if D(entry["level"]) > 0):
-        detail += "Личные улучшения оценены по текущим уровням героев."
+    title = _hero_purchase_title(name, current, target)
+    detail = f"Уровень {current} → {target} за {number(cost)} золота. На балансе {number(gold)}. "
+    if total:
+        detail += f"Оценка изменения общего автоурона — {damage_gain(best_gain)}. "
     else:
-        detail += "Учтены уже купленные личные улучшения и текущая позолота."
+        detail += "Герой начнёт наносить урон автоатакой. "
+    if len(options) > 1:
+        second_gain, other, _, other_level = options[1]
+        ratio = f" ({damage_gain(second_gain)})" if total else ""
+        detail += (f"Следующий по урону вариант на тот же баланс — «{GAME_DATA['heroes'][other]}», "
+                   f"уровень {other_level}{ratio}. ")
+    detail += _hero_skill_detail(heroes)
     return Action("hero", title, detail, ((name, D(target)),))
 
 
@@ -211,10 +238,8 @@ def hero_upgrade(state, *, stalled=False):
     _, hero_id, hero, cap = stage
     entry = state["heroes"].get(hero_id)
     if entry is None:
-        return None
+        return _compare_hero_purchases(state, hero_id, hire_only=True)
     current = int(D(entry["level"]))
-    if current >= cap:
-        return None
     gold = D(state["gold"])
     price_factor = _hero_price_factor(state)
     switch_level = 725 if hero_id == "28" else 1000
@@ -227,8 +252,7 @@ def hero_upgrade(state, *, stalled=False):
             compared = _compare_hero_purchases(state, hero_id)
             if compared:
                 return compared
-            title = (f"Наймите героя «{hero}» и поднимите его до уровня {target}" if current == 0
-                     else f"Поднимите уровень героя «{hero}» до {target}")
+            title = _hero_purchase_title(hero, current, target)
             zone = state.get("run_zone")
             next_step = (f"После покупки атакуйте босса зоны {(zone // 5 + 1) * 5}."
                          if zone is not None else "После покупки продолжите продвижение к боссу.")
@@ -242,7 +266,7 @@ def hero_upgrade(state, *, stalled=False):
                           f"множитель ×{multiplier} к личному урону героя. На покупку нужно до {number(price)} "
                           f"золота, у вас {number(gold)}. " + next_step,
                           ((hero, D(target)),))
-    return None
+    return _compare_hero_purchases(state, hero_id, hire_only=True)
 
 
 def at_boss_frontier(state):
@@ -261,18 +285,26 @@ def _boss_hero_plan(state, income):
         return None
     _, hero_id, name, cap = stage
     heroes = state["heroes"]
+    zone = state["run_zone"]
+    retry = f"После покупки повторите босса зоны {zone + 1}."
+
+    def compared_purchase(*, hire_only=False, waiting=False):
+        compared = _compare_hero_purchases(state, stage[1], hire_only=hire_only, waiting=waiting)
+        if compared:
+            return Action("hero", compared.title, f"{compared.reason} {retry}", compared.upgrades)
+
     if hero_id not in heroes:
-        return None
+        return compared_purchase(hire_only=True)
     current = int(D(heroes[hero_id]["level"]))
     target = max(200, (current // 25 + 1) * 25)
     limit = cap
     if target > cap:
         index = HERO_STAGES.index(stage) + 1
         if index >= len(HERO_STAGES):
-            return None
+            return compared_purchase(hire_only=True)
         _, hero_id, name, _ = HERO_STAGES[index]
         if hero_id not in heroes:
-            return None
+            return compared_purchase(hire_only=True)
         current = int(D(heroes[hero_id]["level"]))
         target = 725 if hero_id == "28" else 1000
         limit = target
@@ -288,11 +320,9 @@ def _boss_hero_plan(state, income):
     if affordable_count:
         target = milestones[affordable_count - 1]
     price = milestone_cost(target)
-    zone = state["run_zone"]
-    compared = _compare_hero_purchases(state, hero_id)
+    compared = compared_purchase(waiting=not affordable_count)
     if compared:
-        return Action("hero", compared.title, f"{compared.reason} После покупки повторите босса зоны {zone + 1}.",
-                      compared.upgrades)
+        return compared
     choice = ((name, D(target)),)
     price_note = (f"«{name}», уровень {current} → {target}. Для покупки нужно до {number(price)} золота, "
                   f"на балансе {number(gold)}.")
@@ -300,9 +330,8 @@ def _boss_hero_plan(state, income):
     if age:
         minutes, seconds = divmod(age, 60)
         price_note = f"Рекорд зоны {zone} держится как минимум {minutes} мин {seconds} с. " + price_note
-    retry = f"После покупки повторите босса зоны {zone + 1}."
     if price <= gold:
-        return Action("hero", f"Поднимите уровень героя «{name}» до {target}", f"{price_note} {retry}", choice)
+        return Action("hero", _hero_purchase_title(name, current, target), f"{price_note} {retry}", choice)
     return Action("farm", f"Фармите зону {zone} для прокачки героя «{name}» до уровня {target}",
                   f"{price_note} Осталось накопить до {number(price - gold)}. {retry}", choice)
 
@@ -318,6 +347,8 @@ def _hero_changed(old, later):
             continue
         earlier_level = int(D(before.get("level", 0)))
         level = int(D(after.get("level", 0)))
+        if not earlier_level and level and hero_id in HERO_PRICES:
+            return True
         if ("upgradeDamageMultiplier" in before and "upgradeDamageMultiplier" in after
                 and before["upgradeDamageMultiplier"] != after["upgradeDamageMultiplier"] and level > 0):
             return True
@@ -1142,8 +1173,6 @@ def hero_review(state, action):
         level = state["heroes"][stage[1]]["level"]
         _, target = action.upgrades[0]
         detail = f"{stage[2]} · уровень {number(level)} → {target}."
-        if stage[1] == "7":
-            detail += f" Следующий герой — {GAME_DATA['heroes']['28']}, когда хватит золота на уровень 725."
         return Check("hero", "Герои", "recommended", detail)
     if action.kind in {"ascend", "transcend"}:
         return Check("hero", "Герои", "ok", "Уровни героев сбросятся. Выполните рекомендованный сброс.")
@@ -1161,9 +1190,7 @@ def hero_review(state, action):
     _, hero_id, name, _ = stage
     current = number(state["heroes"][hero_id]["level"])
     return Check("hero", "Герои", "ok", f"{name} — уровень {current}. "
-                 "Крупной покупки по текущему плану не требуется."
-                 + (f" Следующий герой — {GAME_DATA['heroes']['28']}, когда хватит золота на уровень 725."
-                    if hero_id == "7" else ""))
+                 "Крупной покупки по текущему плану не требуется.")
 
 
 def _farm_status(state, observation, action, boss_hold_seconds):

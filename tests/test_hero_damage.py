@@ -50,3 +50,50 @@ def test_samurai_stage_compares_developed_early_heroes_outside_the_gild_chart():
     state = run_history(heroes=heroes, gold="3e50", ancients={"28": {"level": "50"}})[-1][1]
     choice = hero_upgrade(state)
     assert choice.upgrades[0][1] == 751 and "Самурай в маске" in choice.reason
+
+
+@pytest.mark.parametrize(("gold", "heroes", "winner", "other", "price"), [
+    # Dec 1, 19:43:15, 19:54:15 and 20:06:46. Keep the route hero and
+    # the top two purchases from each save. The previous hire is not required.
+    ("1.77354989413835e41", {"7": (950, 0, 20), "11": (200, 3, 20), "27": (0, 0, 1)},
+     ("Рыцарь ужаса", 12), "Наталья", "1.7016e41"),
+    ("2.31867188977988e55", {"7": (950, 0, 20), "9": (200, 3, 20), "28": (0, 2, 1)},
+     ("Атлас", 2), "Леший", "1.9690e55"),
+    ("1.6078331190651e71", {"7": (950, 0, 20), "2": (2300, 5, 20), "29": (0, 0, 1)},
+     ("Терра", 11), "Лесной кот", "1.5014e71"),
+])
+def test_hires_compete_before_reaching_their_gild_chart_stage(gold, heroes, winner, other, price):
+    entries = {key: {"level": str(level), "epicLevel": str(gilds), "upgradeDamageMultiplier": str(personal)}
+               for key, (level, gilds, personal) in heroes.items()}
+    state = run_history(gold=gold, heroes=entries, ancients={"11": {"level": "5"}, "28": {"level": "72"}})[0][1]
+    choice = hero_upgrade(state)
+    name, level = winner
+    assert choice.upgrades == (winner,)
+    assert choice.title == f"Наймите героя «{name}» и поднимите его до уровня {level}"
+    assert f"Уровень 0 → {level} за {price}" in choice.reason and other in choice.reason
+
+
+def test_unhired_hero_needs_the_actual_first_level_price_and_a_save_entry():
+    heroes = {"7": {"level": "200", "upgradeDamageMultiplier": "20"},
+              "28": {"level": "0", "upgradeDamageMultiplier": "1"}, "41": {"level": "0"}}
+    state = run_history(gold=str(10**55 - 1), heroes=heroes)[0][1]
+    before = hero_upgrade(state)
+    assert "Самурай" in before.title and "Атлас" not in before.reason
+    state["gold"] = "1e55"
+    choice = hero_upgrade(state)
+    assert choice.title == "Наймите героя «Атлас»" and choice.upgrades == (("Атлас", 1),)
+    assert "Уровень 0 → 1 за 1.0000e55" in choice.reason
+    del heroes["28"]
+    assert "Самурай" in hero_upgrade(state).title
+    heroes["41"]["level"] = "1"
+    assert hero_upgrade(state) is None
+
+
+def test_low_level_owned_hero_does_not_get_credit_for_unpurchased_skills():
+    heroes = {"7": {"level": "950", "upgradeDamageMultiplier": "20"},
+              "29": {"level": "9", "upgradeDamageMultiplier": "1"}}
+    state = run_history(gold="1e72", heroes=heroes)[0][1]
+    choice = hero_upgrade(state)
+    assert choice.title == "Поднимите уровень героя «Терра» до 32" and choice.upgrades == (("Терра", 32),)
+    assert "9 → 32 за 9.8240e71" in choice.reason
+    assert "общего автоурона — ×3.56." in choice.reason  # 32/9, without buying the level 10 and 25 skills

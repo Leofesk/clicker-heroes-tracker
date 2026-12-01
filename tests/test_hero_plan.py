@@ -131,6 +131,36 @@ def test_one_more_damage_milestone_is_worth_buying_at_a_wall():
     assert action.kind == "hero" and "1525" in action.title
 
 
+@pytest.mark.parametrize("carry_level", ["2400", "2425"])
+def test_hire_can_beat_saving_for_the_carry_even_at_the_route_cap(carry_level):
+    heroes = {"7": {"level": carry_level, "epicLevel": "0", "upgradeDamageMultiplier": "20"},
+              "29": {"level": "0", "epicLevel": "3", "upgradeDamageMultiplier": "1"}}
+    saves = run_history(zones=[5004] * 6, gold="1e72", heroes=heroes, ancients={"28": {"level": "72"}})
+    state = saves[-1][1]
+    choice = hero_upgrade(state)
+    assert choice.upgrades == (("Терра", 30),)
+    assert "Следующий по урону" not in choice.reason  # The carry's next level is unaffordable.
+    boss = next_action(state, [], saves)
+    assert boss.title == choice.title and boss.upgrades == choice.upgrades
+    assert "повторите босса зоны 5005" in boss.reason
+
+
+def test_a_hire_weaker_than_one_level_of_the_carry_preserves_the_pause():
+    heroes = {"7": {"level": "2424", "epicLevel": "0", "upgradeDamageMultiplier": "20"},
+              "28": {"level": "0", "epicLevel": "0", "upgradeDamageMultiplier": "1"}}
+    saves = run_history(zones=[5004] * 6, gold="1e55", heroes=heroes, ancients={})
+    state = saves[-1][1]
+    assert hero_upgrade(state) is None
+    boss = next_action(state, [], saves)
+    assert boss.kind == "farm" and boss.upgrades == (("Самурай в маске", 2425),)
+    stamp, _ = saves[-1]
+    after = {**state, "heroes": {**heroes, "28": {**heroes["28"], "level": "1"}},
+             "play_seconds": state["play_seconds"] + 30}
+    saves.append((stamp + 30, after))
+    assert observe_run(after, saves).elapsed == 0
+    assert observe_run(after, saves, income_only=True).elapsed >= 300
+
+
 def test_atlas_competes_with_the_developed_samurai_when_his_725th_level_is_affordable():
     state = samurai_run()[-1][1]
     state["heroes"]["7"]["level"] = "2350"
