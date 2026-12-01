@@ -48,6 +48,16 @@ HERO_STAGES = [
 ]
 
 
+def _hero_price_factor(state):
+    # Steam's HeroCostFormula1 applies Dogcog to the whole purchase.
+    dogcog = D(state.get("ancients", {}).get("11", {}).get("level", 0))
+    inventory = state.get("relic_inventory") or {}
+    for piece in inventory.get("pieces", ()):
+        if piece["slot"] <= inventory["capacity"]:
+            dogcog += D(piece["bonuses"].get("19", 0))
+    return D("0.0000000001") + D("0.9999999999") * (-dogcog / 100).exp()
+
+
 def _hero_stage(state):
     gold = D(state["gold"])
     if gold >= D("1e280") or any(int(hero_id) > 40 and D(hero["level"]) > 0
@@ -60,15 +70,16 @@ def _hero_stage(state):
         switch_level = 725 if hero_id == "28" else 1000
         if level >= switch_level:
             return stage
-        if gold.adjusted() >= threshold and (hero_id == "7" or entry is None or
-                                             _hero_levels_cost(hero_id, level, switch_level) <= gold):
+        if gold.adjusted() < threshold:
+            continue
+        if hero_id == "7" or entry is None or _hero_levels_cost(hero_id, level, switch_level,
+                                                               _hero_price_factor(state)) <= gold:
             return stage
 
 
-def _hero_levels_cost(hero_id, current, target):
-    # Ignoring Dogcog and rounding up gives an affordable upper bound.
+def _hero_levels_cost(hero_id, current, target, price_factor):
     return (HERO_PRICES[hero_id] * (D("1.07") ** target - D("1.07") ** current)
-            / D(".07")).to_integral_value(rounding="ROUND_CEILING")
+            / D(".07") * price_factor).to_integral_value(rounding="ROUND_FLOOR")
 
 
 def _early_damage_levels(level):
@@ -86,13 +97,14 @@ def _first_run_hero(state):
     best_gain = 0
     best = None
     upcoming = None
+    price_factor = _hero_price_factor(state)
     for hero_id, base_dps in EARLY_BASE_DPS.items():
         if hero_id not in heroes:
             continue
         entry = heroes[hero_id]
         level = int(D(entry["level"]))
         gild = 1 + D(".5") * D(entry.get("epicLevel", 0))
-        hire_cost = EARLY_HIRE_COSTS[hero_id]
+        hire_cost = _hero_levels_cost(hero_id, 0, 1, price_factor)
         if hire_cost > gold:
             # Compare saving for the next hire if already at least halfway there.
             if upcoming is None and level == 0 and gold * 2 >= hire_cost:
@@ -100,7 +112,7 @@ def _first_run_hero(state):
             continue
         # Even the cheapest hero costs over 1e35 for the step from 1200 to 1201.
         candidates = range(level + 1, 1201)
-        count = bisect_right(candidates, gold, key=lambda end: _hero_levels_cost(hero_id, level, end))
+        count = bisect_right(candidates, gold, key=lambda end: _hero_levels_cost(hero_id, level, end, price_factor))
         if not count:
             continue
         target = level + count
@@ -112,13 +124,14 @@ def _first_run_hero(state):
             best_gain = gain
             best = hero_id, level, target
     if best is None and "2" in heroes and all(D(heroes[k]["level"]) == 0 for k in EARLY_HIRE_COSTS if k in heroes):
-        return Action("farm", "Накопите 50 золота на героя «Лесной кот»",
+        first_hire = _hero_levels_cost("2", 0, 1, price_factor)
+        return Action("farm", f"Накопите {number(first_hire)} золота на героя «Лесной кот»",
                       f"У вас {number(gold)} золота. Убивайте монстров кликами до найма первого героя с автоатакой.")
     if upcoming:
         next_id, hire_cost, hire_gain = upcoming
         # Spending now delays the hire. Save when that single level offers
         # more damage per gold than the strongest currently affordable bundle.
-        if best is None or hire_gain * _hero_levels_cost(*best) > best_gain * hire_cost:
+        if best is None or hire_gain * _hero_levels_cost(*best, price_factor) > best_gain * hire_cost:
             name = GAME_DATA["heroes"][next_id]
             return Action("farm", f"Накопите золото на героя «{name}»",
                           f"На найм нужно до {number(hire_cost)} золота, у вас {number(gold)}. "
@@ -130,7 +143,7 @@ def _first_run_hero(state):
         for key in EARLY_HIRE_COSTS.keys() & heroes.keys():
             current = int(D(heroes[key]["level"]))
             if current < 1200:
-                costs.append((_hero_levels_cost(key, current, current + 1), key, current + 1))
+                costs.append((_hero_levels_cost(key, current, current + 1, price_factor), key, current + 1))
         if not costs:
             return None
         price, key, target = min(costs)
@@ -140,7 +153,7 @@ def _first_run_hero(state):
                       f"У вас {number(gold)}. Осталось собрать {number(price - gold)}.")
     hero_id, level, target = best
     name = GAME_DATA["heroes"][hero_id]
-    price = _hero_levels_cost(hero_id, level, target)
+    price = _hero_levels_cost(hero_id, level, target, price_factor)
     if level:
         title = f"Поднимите уровень героя «{name}» до {target}"
     else:
@@ -162,12 +175,13 @@ def hero_upgrade(state, *, stalled=False):
     if current >= cap:
         return None
     gold = D(state["gold"])
+    price_factor = _hero_price_factor(state)
     switch_level = 725 if hero_id == "28" else 1000
     for target in range(cap, max(199, current), -25):
         if (not stalled and target - current < 100 and target // 1000 == current // 1000
                 and not current < switch_level <= target):
             break
-        price = _hero_levels_cost(hero_id, current, target)
+        price = _hero_levels_cost(hero_id, current, target, price_factor)
         if price <= gold:
             title = (f"Наймите героя «{hero}» и поднимите его до уровня {target}" if current == 0
                      else f"Поднимите уровень героя «{hero}» до {target}")
@@ -227,17 +241,10 @@ def _boss_hero_plan(state, income):
         target = 725 if hero_id == "28" else 1000
         limit = target
 
-    # Build 6144: Dogcog reduces hero level prices by
-    # 99.99999999 * (1 - exp(-0.01 * effective level)) percent.
-    dogcog = D(state["ancients"].get("11", {}).get("level", 0))
-    inventory = state.get("relic_inventory") or {}
-    for piece in inventory.get("pieces", ()):
-        if piece["slot"] <= inventory["capacity"]:
-            dogcog += D(piece["bonuses"].get("19", 0))
-    price_factor = D("0.0000000001") + D("0.9999999999") * (-dogcog / 100).exp()
+    price_factor = _hero_price_factor(state)
 
     def milestone_cost(level):
-        return (_hero_levels_cost(hero_id, current, level) * price_factor).to_integral_value(rounding="ROUND_CEILING")
+        return _hero_levels_cost(hero_id, current, level, price_factor)
 
     gold = D(state["gold"])
     milestones = range(target, limit + 1, 25)

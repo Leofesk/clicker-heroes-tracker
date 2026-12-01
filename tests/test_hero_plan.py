@@ -45,7 +45,7 @@ def test_early_hero_plan_uses_available_levels_and_is_specific_to_first_run():
     state = run_history(run_number=0, gold="2339", heroes=heroes)[0][1]
     action = hero_upgrade(state)
     assert action.upgrades == (("Иван, дебошир", 8),)
-    assert "2 315" in action.reason and hero_review(state, action).status == "recommended"
+    assert "2 314" in action.reason and hero_review(state, action).status == "recommended"
     for changes in ({"run_number": 1}, {"run_number": None}, {"transcensions": 0}):
         assert hero_upgrade({**state, **changes}) is None
 
@@ -141,6 +141,21 @@ def test_atlas_becomes_the_carry_when_his_725th_level_is_affordable():
     purchase = hero_upgrade(state)
     assert "Наймите" in purchase.title and "Атлас" in purchase.title and "725" in purchase.title
     assert "×5" in purchase.reason
+
+
+def test_dogcog_makes_lilin_switch_affordable_before_the_boss():
+    # Zone 1813. The next hero can reach 1000 only with Dogcog's discount.
+    state = run_history(offsets=[0], gold="2.7112955905662e145",
+                        heroes={"31": {"level": "1500"}, "32": {"level": "200"}},
+                        ancients={"11": {"level": "26"}})[0][1]
+    choice = hero_upgrade(state)
+    assert choice.upgrades == (("Лилин", 1000),) and "2.6654e145" in choice.reason
+    state["ancients"]["11"]["level"] = "20"
+    piece = {"bonuses": {"19": "6"}, "slot": 5}
+    state["relic_inventory"] = {"capacity": 4, "pieces": [piece]}
+    assert hero_upgrade(state) is None
+    piece["slot"] = 4
+    assert hero_upgrade(state) == choice
 
 
 def test_samurai_thousandth_level_has_a_special_damage_multiplier():
