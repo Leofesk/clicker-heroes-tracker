@@ -252,7 +252,7 @@ def ancient_budget_key(state):
 def show_ancient_calculator(state, action, *, visible):
     budget_key = ancient_budget_key(state)
     if budget_key not in st.session_state:
-        st.session_state[budget_key] = "После Вознесения" if action.kind == "ascend" else "Сейчас"
+        st.session_state[budget_key] = "После Вознесения" if action.kind in {"ascend", "consider_ascension"} else "Сейчас"
     mode = st.radio("Когда покупать уровни", ["Сейчас", "После Вознесения"],
                     index=None, key=budget_key, horizontal=True)
     scientific = st.toggle("Экспоненциальная запись (1.23e6)",
@@ -422,13 +422,15 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
         if action.kind == "outsiders" and not stale:
             # These purchases use the current balance; the calculator models a full respec.
             st.write(" · ".join(f"{name} → {pretty(level)}" for name, level in action.upgrades))
-        if not stale and (action.kind == "ancients" or (action.kind == "ascend" and ascension.after_level is not None)):
+        future_plan = action.kind in {"ascend", "consider_ascension"} and ascension.after_level is not None
+        if not stale and (action.kind == "ancients" or future_plan):
             st.button("Открыть план патриархов", on_click=open_ancient_plan,
                       args=(ancient_budget_key(state),
-                            "После Вознесения" if action.kind == "ascend" else "Сейчас"))
+                            "После Вознесения" if future_plan else "Сейчас"))
         if not stale:
             st.subheader("Рекомендации по сохранению")
-        show_checks(sorted(checks, key=lambda c: (c.kind != action.kind, priority[c.status])), inventory, relic_plan)
+        primary_check = "ascend" if action.kind == "consider_ascension" else action.kind
+        show_checks(sorted(checks, key=lambda c: (c.kind != primary_check, priority[c.status])), inventory, relic_plan)
     with st.expander("Как выбран совет · правила и источники"):
         if ascension.first_run:
             st.markdown("**Первый забег после Преодоления.** В начале забега трекер сравнивает, сколько урона "
@@ -445,7 +447,11 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
                     "Он учитывает весь этот период, включая покупки уровней и переносы позолоты. Если прирост не превышает "
                     f"1% от награды в конце окна, трекер сравнивает целевые уровни патриарха «{ANCIENTS[5]}» на текущий баланс и на баланс "
                     "после сброса. Когда вторая цель минимум вдвое выше первой и способность Аменхотепа доступна, "
-                    "совет — **«Сделайте Вознесение»**, даже при продвижении по зонам. Пауза в игре, новый забег "
+                    "совет — **«Сделайте Вознесение»**, даже при продвижении по зонам. "
+                    "Раньше этого срока может появиться вариант **«Можно вознестись сейчас»**. "
+                    "Он учитывает остановки у боссов и замедление на обычной зоне. Если доход за последние пять минут "
+                    "в душах за час опустился ниже среднего с начала забега, карточка показывает оба темпа и выгоду сброса. "
+                    "Пауза в игре, новый забег "
                     "или разрыв записей больше двух минут начинают новый отсчёт. Пороги выбраны для трекера. "
                     "[Руководство Playsaurus по Вознесению](https://blog.clickerheroes.com/when-to-ascend-in-clicker-heroes/)")
         st.markdown("Первое Преодоление открывается после босса зоны 300. При силе ниже 24% трекер "

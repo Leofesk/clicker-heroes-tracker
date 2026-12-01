@@ -33,7 +33,8 @@ def test_upgrading_the_carry_triggers_a_boss_retry_without_losing_the_reset_coun
     for _, state in saves[10:]:
         state["heroes"] = {"32": {"level": "1425", "epicLevel": "2"}}
     before = next_action(saves[9][1], [], saves[:10])
-    assert before.upgrades == (("Лилин", 1425),) and "6 мин активной игры" in before.reason
+    assert before.kind == "consider_ascension" and "1400 → 1425" in before.reason
+    assert "6 мин активной игры" in before.reason
     after = next_action(saves[10][1], [], saves[:11])
     assert "Повторите попытку на боссе зоны 2105" == after.title
     assert "1 425" in after.reason and "5 мин активной игры" in after.reason
@@ -63,10 +64,12 @@ def test_recent_advance_does_not_hide_late_game_boss_or_anticipate_ascension():
     held = ascension.observation.boss_hold_seconds
     assert observation.complete and observation.moving and held == 210
     action = next_action(state, [], saves)
-    assert action.kind == "farm" and "4175" in action.title and "до проверки Вознесения 9:30" in action.title
-    assert "3 мин 30 с" in action.reason and "До решения о Вознесении" in action.reason
-    check = next(c for c in recommendation_checks(state, [], saves, action) if c.kind == "farm")
-    assert check.status == "recommended" and "4175" in check.detail
+    assert action.kind == "consider_ascension" and "5 000 душ" in action.title
+    assert "У босса 4175 рекорд стоит 3:30" in action.reason and "9 мин 30 с" in action.reason
+    assert "0 душ/ч" in action.reason
+    checks = {c.kind: c for c in recommendation_checks(state, [], saves, action)}
+    assert checks["farm"].status == "ok" and checks["ascend"].status == "recommended"
+    assert "можно сделать сейчас" in checks["ascend"].label
     panel = pace_html(observation, saves[-1][0], boss_hold_seconds=held)
     assert "Рекорд у босса без изменений" in panel and "Темп сохраняется" not in panel
 

@@ -11,6 +11,7 @@ from .hero_damage import (BASE_DAMAGE, EARLY_HIRE_COSTS, HERO_PRICES, effective_
 from .math_game import ANCIENTS, GAME_DATA, OUTSIDERS, affordable, idle_plan, outsider_cost, outsider_plan
 from .purchase_plan import format_purchase_level, plan_purchases
 from .relic_plan import plan_relics
+from .run_efficiency import run_efficiency
 
 
 def number(value):
@@ -367,6 +368,14 @@ class ObservationPoint:
     pending: D
     selected_zone: int | None = None
 
+    @property
+    def at_frontier(self):
+        return self.selected_zone in (self.zone, self.zone + 1)
+
+    @property
+    def at_boss(self):
+        return (self.zone + 1) % 5 == 0 and self.at_frontier
+
 
 @dataclass(frozen=True)
 class RunObservation:
@@ -384,12 +393,9 @@ class RunObservation:
         if not self.samples:
             return 0
         last = self.samples[-1]
-        boss = last.zone + 1
-        if boss % 5:
-            return 0
         first = last
         for point in reversed(self.samples):
-            if point.zone != last.zone or point.selected_zone not in (last.zone, boss):
+            if point.zone != last.zone or not point.at_boss:
                 break
             first = point
         return last.stamp - first.stamp
@@ -814,7 +820,7 @@ class AscensionAssessment:
                      and (not self.first_run or last.zone - point.zone <= 1))
         return max(0, start.stamp + obs.window - last.stamp)
 
-    def wait_detail(self):
+    def wait_detail(self, *, early_option=False):
         wait = self.decision_wait_seconds
         if not wait:
             return ""
@@ -823,6 +829,8 @@ class AscensionAssessment:
         if seconds:
             duration = (duration + f" {seconds} с").strip()
         condition = "рекорд и награда сохранятся" if self.first_run else "награда сохранится"
+        if early_option:
+            return f"Если {condition}, через {duration} активной игры сработает и правило 15 минут."
         return (f"До решения о Вознесении — ещё {duration} активной игры, если {condition}. "
                 "Трекер проверит условия при следующем автосохранении после этого срока.")
 
@@ -911,6 +919,36 @@ def relic_reset_detail(inventory, relic_plan, kind):
     return relic_plan.salvage_note
 
 
+def _compare_farming(state, action, observation, ascension, relic_plan):
+    efficiency = run_efficiency(state, ascension.observation)
+    if efficiency is None:
+        return action
+    compared = efficiency.detail(number)
+    points = observation.samples
+    slow_zone = observation.stalled and points[-1].selected_zone == points[-1].zone + 1
+    # Give a just-purchased hero milestone its first retry on a supported route.
+    if not (efficiency.slower_than_run and ascension.can_ascend and ascension.strong_gain
+            and (efficiency.recent_wall or slow_zone) and points and points[-1].at_frontier
+            and (observation.elapsed or _hero_stage(state) is None)):
+        return Action(action.kind, action.title, f"{action.reason} {compared}", action.upgrades)
+    zone = state["run_zone"]
+    held = ascension.observation.boss_hold_seconds
+    if held:
+        minutes, seconds = divmod(held, 60)
+        frontier = f"У босса {zone + 1} рекорд стоит {minutes}:{seconds:02d} или дольше."
+    elif efficiency.recent_wall:
+        frontier = f"После задержки у босса {efficiency.recent_wall} рекорд достиг зоны {zone}."
+    else:
+        frontier = f"Новых зон за {observation.elapsed // 60} мин — {observation.gained_zones}."
+    plan = (f"Цель патриарха «{ANCIENTS[5]}» по Idle-плану вырастет с {number(ascension.current_level)} "
+            f"до {number(ascension.after_level)}.")
+    purchase = action.reason if action.upgrades else ""
+    wait = ascension.wait_detail(early_option=True)
+    reminder = relic_reset_detail(state.get("relic_inventory"), relic_plan, "ascend")
+    return Action("consider_ascension", f"Можно вознестись сейчас за {number(state['pending'])} душ",
+                  " ".join(filter(None, (compared, frontier, plan, purchase, wait, reminder))))
+
+
 def next_action(state, events, snapshots, *, observation=None, ascension=None, relic_plan=None):
     observation = observation or observe_run(state, snapshots)
     ascension = ascension or assess_ascension(state, snapshots)
@@ -932,6 +970,8 @@ def next_action(state, events, snapshots, *, observation=None, ascension=None, r
                           f"Занято мест экипировки — {relics['equipped']} из {relics['capacity']}. "
                           f"В сумке {relics['bag']}. Откройте реликвии в игре и поставьте предмет в свободное место, "
                           "чтобы его бонус действовал в этом забеге.")
+    if action.kind == "farm" and not ascension.first_run:
+        action = _compare_farming(state, action, observation, ascension, relic_plan)
     if action.kind in {"farm", "hero"} and ascension.observation.boss_hold_seconds:
         wait = ascension.wait_detail()
         if wait:
@@ -1088,6 +1128,8 @@ def _farm_status(state, observation, action, boss_hold_seconds):
         return "unknown", "Рекорд текущего забега появится со следующим игровым сохранением."
     if action.kind in {"ascend", "transcend"}:
         return "ok", f"Забег достиг зоны {zone}. Следующий шаг — сброс, указанный выше."
+    if action.kind == "consider_ascension":
+        return "ok", "Последние минуты снизили средний доход душ за забег."
     current = int(D(state["currentZoneHeight"]))
     if current + 1 < zone:
         return "recommended", f"Вы на зоне {current}. Вернитесь к продвижению на зоне {zone + 1}."
@@ -1139,6 +1181,8 @@ def _ascension_status(state, ascension, action, urgency):
             return status, f"Используйте «Вознесение» Аменхотепа, чтобы получить {reward} душ. {timing}".strip()
         return status, (f"Используйте «Вознесение» Аменхотепа, чтобы получить {reward} душ. "
                         f"После сброса откройте план патриархов на вкладке «Калькуляторы». {timing}").strip()
+    if action.kind == "consider_ascension":
+        return "recommended", action.reason
     if action.kind == "outsiders":
         return "ok", "Сначала используйте доступные древние души. Цена патриархов может измениться."
     return _ascension_outlook(state, ascension)
@@ -1256,6 +1300,8 @@ def recommendation_checks(state, events, snapshots, action, *, observation=None,
     ascension_label = "Вознесение — пока отложите"
     if action.kind == "ascend":
         ascension_label = "Вознесение — сделайте сейчас"
+    elif action.kind == "consider_ascension":
+        ascension_label = "Вознесение — можно сделать сейчас"
     elif ascension_status == "unknown":
         ascension_label = "Вознесение"
     inventory = state.get("relic_inventory")
