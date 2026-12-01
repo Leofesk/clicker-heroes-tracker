@@ -183,4 +183,4 @@ def test_ascension_needs_a_positive_collectible_reward_and_an_applicable_idle_pl
 def test_precedence_of_an_eligible_transcension():
     saves = upgraded_run(offsets=range(0, 901, 60), as_now=3, as_gain_runs=3)
     assert assess_ascension(saves[-1][1], saves).ready
-    assert action(saves).kind == "transcend"
+    assert action(saves).kind == "consider_transcension"

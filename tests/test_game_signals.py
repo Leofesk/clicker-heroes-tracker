@@ -166,3 +166,14 @@ def test_invalid_reroll_counter_cannot_make_a_transcension_forecast(save, reroll
     save["ancients"]["rerollSoulsSpent"] = rerolls
     state = read_state(save)
     assert state["as_banked"] is state["as_now"] is state["as_next_hs"] is None
+
+
+def test_current_ascension_baseline_belongs_to_the_same_cycle_and_run(save):
+    row = {"id": 2, "transcensionId": 1, "heroSoulsStart": "900"}
+    save["stats"] = {"currentAscension": row}
+    state = read_state(save)
+    assert state["as_at_run_start"] == 5
+    row["id"] = 1
+    assert "as_at_run_start" not in read_state(save)
+    row.update(id=2, transcensionId=0)
+    assert "as_at_run_start" not in read_state(save)

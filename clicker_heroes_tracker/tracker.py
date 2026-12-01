@@ -141,6 +141,12 @@ def _transcension_rewards(data, pending):
     cycle = stats.get("currentTranscension", {})
     if cycle.get("id") != cycle_id:
         cycle = stats.get("transcensions", {}).get(str(cycle_id), {})
+    current_run = stats.get("currentAscension", {})
+    if (current_run.get("transcensionId") == cycle_id and current_run.get("id") is not None
+            and current_run["id"] == data.get("numAscensionsThisTranscension")):
+        start = _nonnegative(current_run.get("heroSoulsStart"))
+        if start is not None:
+            rewards["as_at_run_start"] = payout(start)
     for run in cycle.get("ascensions", {}).values():
         if run.get("transcensionId", cycle_id) != cycle_id or run.get("endTime", 0) <= run.get("startTime", 0):
             continue

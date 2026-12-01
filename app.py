@@ -225,12 +225,13 @@ def show_overview(observed, state, action, inventory, relic_plan):
     if datetime.now(timezone.utc).timestamp() - observed > 120:
         written_at = datetime.fromtimestamp(observed, ZoneInfo("Europe/Moscow"))
         st.caption(f"Разбор по сохранению от {written_at:%d.%m.%Y %H:%M:%S} МСК.")
-    if action.kind == "transcend":
-        overview_note = relic_reset_detail(inventory, relic_plan, action.kind) or relic_plan.detail
+    transcending = action.kind in {"transcend", "consider_transcension"}
+    if transcending:
+        overview_note = relic_reset_detail(inventory, relic_plan, "transcend") or relic_plan.detail
     else:
         overview_note = relic_plan.detail
     st.html(f'<p>{escape(overview_note)}</p>')
-    items = relic_items_html(inventory, relic_plan, transcend=action.kind == "transcend")
+    items = relic_items_html(inventory, relic_plan, transcend=transcending)
     if items:
         st.html(items)
     for field, title, names in (("heroes", "Герои", GAME["heroes"]),
@@ -429,7 +430,7 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
                             "После Вознесения" if future_plan else "Сейчас"))
         if not stale:
             st.subheader("Рекомендации по сохранению")
-        primary_check = "ascend" if action.kind == "consider_ascension" else action.kind
+        primary_check = {"consider_ascension": "ascend", "consider_transcension": "transcend"}.get(action.kind, action.kind)
         show_checks(sorted(checks, key=lambda c: (c.kind != primary_check, priority[c.status])), inventory, relic_plan)
     with st.expander("Как выбран совет · правила и источники"):
         if ascension.first_run:
@@ -455,7 +456,10 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
                     "или разрыв записей больше двух минут начинают новый отсчёт. Пороги выбраны для трекера. "
                     "[Руководство Playsaurus по Вознесению](https://blog.clickerheroes.com/when-to-ascend-in-clicker-heroes/)")
         st.markdown("Первое Преодоление открывается после босса зоны 300. При силе ниже 24% трекер "
-                    "учитывает завершённые Вознесения, поднявшие награду в древних душах. После 24% "
+                    "считает забеги, поднявшие награду в древних душах. Преодоление само забирает ожидающие души, "
+                    "поэтому текущий забег тоже входит в сравнение. После третьего результативного забега "
+                    "карточка предлагает выбрать между Преодолением и ещё одним забегом. "
+                    "После четвёртого при замедлении она советует Преодоление. Начиная с 24% "
                     "он сравнивает достигнутые зоны последних забегов с текущим темпом. "
                     "[Руководство Playsaurus](https://blog.clickerheroes.com/when-should-you-transcend-zone-300-and-beyond-explained/) · "
                     "[Гайд сообщества](https://ch.jehare.nl/guide/)")

@@ -611,6 +611,8 @@ def gild_review(state, game, action, *, observation=None):
         return Check("gilds", label, "ok", f"Для переноса на героя «{hero}» нет позолот у других героев.")
     if level < required:
         return Check("gilds", label, "ok", f"Пока сохраняйте позолоту. Ориентир для героя «{hero}» — уровень {number(required)}.")
+    if action and action.kind == "consider_transcension":
+        return Check("gilds", label, "ok", "Вернитесь к переносу позолоты, если продолжите этот цикл.")
     if action and action.kind in ("ascend", "transcend"):
         return Check("gilds", label, "ok", "Сохраните души до сброса и следующего расчёта.")
     balance = D(state["heroSouls"])
@@ -902,7 +904,7 @@ def assess_ascension(state, snapshots):
 def relic_reset_detail(inventory, relic_plan, kind):
     if not inventory:
         return ""
-    if kind == "transcend" and (inventory["equipped"] or inventory["bag"]):
+    if kind in {"transcend", "consider_transcension"} and (inventory["equipped"] or inventory["bag"]):
         return "При Преодолении исчезнут все реликвии, включая надетые, и кузнечные ядра."
     if kind != "ascend":
         return ""
@@ -919,7 +921,49 @@ def relic_reset_detail(inventory, relic_plan, kind):
     return relic_plan.salvage_note
 
 
-def _compare_farming(state, action, observation, ascension, relic_plan):
+def _productive_runs(state):
+    completed = state.get("as_gain_runs")
+    if completed is None:
+        return None, False
+    before = state.get("as_at_run_start")
+    if before is None:
+        before = state.get("as_banked")
+    gain = state.get("as_now")
+    return completed, before is not None and gain is not None and gain > before
+
+
+def _productive_transcension(state, events, *, early=False):
+    """Choose a reset at a qualifying decision point in the early TP strategy."""
+    gain = state.get("as_now")
+    if (not state.get("can_transcend") or gain is None or gain <= 0 or not state["transcensions"]
+            or D(state["power"]) >= 24):
+        return None
+    completed, productive_now = _productive_runs(state)
+    if completed is None or completed + productive_now < 3:
+        return None
+    total = completed + productive_now
+    progress = f"Завершено Вознесений с приростом древних душ в этом цикле — {completed}."
+    if productive_now:
+        progress += f" Текущий забег тоже принёс прирост. Вместе с ним таких забегов — {total}."
+    reward = f"Прямое Преодоление сейчас даст {number(gain)} древних душ"
+    if D(state.get("pending", 0)) > 0:
+        reward += " с учётом ожидаемых душ за Вознесение"
+    parts = [progress, reward + "."]
+    optional = total == 3 or early
+    if optional and productive_now and state.get("can_ascend") and D(state.get("pending", 0)) > 0:
+        parts.append(f"Чтобы остаться в этом цикле, можно вознестись за {number(state['pending'])} душ "
+                     "героев и пройти ещё один забег.")
+    elif optional:
+        parts.append("Можно продолжить начавшийся забег и вернуться к Преодолению позже.")
+    if state.get("as_next_hs") is not None:
+        parts.append(f"До +{gain + 1} осталось заработать {number(state['as_next_hs'])} душ героев.")
+    reason = " ".join(filter(None, parts))
+    if optional:
+        return Action("consider_transcension", f"Можно сделать Преодоление за {number(gain)} древних душ", reason)
+    return Action("transcend", "Сделайте Преодоление", reason)
+
+
+def _compare_farming(state, events, action, observation, ascension, relic_plan):
     efficiency = run_efficiency(state, ascension.observation)
     if efficiency is None:
         return action
@@ -940,6 +984,9 @@ def _compare_farming(state, action, observation, ascension, relic_plan):
         frontier = f"После задержки у босса {efficiency.recent_wall} рекорд достиг зоны {zone}."
     else:
         frontier = f"Новых зон за {observation.elapsed // 60} мин — {observation.gained_zones}."
+    transcend = _productive_transcension(state, events, early=True)
+    if transcend:
+        return Action(transcend.kind, transcend.title, f"{compared} {frontier} {transcend.reason}")
     plan = (f"Цель патриарха «{ANCIENTS[5]}» по Idle-плану вырастет с {number(ascension.current_level)} "
             f"до {number(ascension.after_level)}.")
     purchase = action.reason if action.upgrades else ""
@@ -955,10 +1002,6 @@ def next_action(state, events, snapshots, *, observation=None, ascension=None, r
     action = _progression_action(state, events, observation=observation, ascension=ascension)
     relics = state.get("relic_inventory")
     relic_plan = relic_plan or plan_relics(relics, state.get("ancients"))
-    if action.kind in {"ascend", "transcend"}:
-        reminder = relic_reset_detail(relics, relic_plan, action.kind)
-        if reminder:
-            return Action(action.kind, action.title, f"{action.reason} {reminder}", action.upgrades)
     if action.kind == "farm" and ascension.first_run_payoff and state.get("can_ascend") is False:
         return action  # Gold is being saved for the first Ascension.
     if relics and relics["bag"]:
@@ -971,7 +1014,11 @@ def next_action(state, events, snapshots, *, observation=None, ascension=None, r
                           f"В сумке {relics['bag']}. Откройте реликвии в игре и поставьте предмет в свободное место, "
                           "чтобы его бонус действовал в этом забеге.")
     if action.kind == "farm" and not ascension.first_run:
-        action = _compare_farming(state, action, observation, ascension, relic_plan)
+        action = _compare_farming(state, events, action, observation, ascension, relic_plan)
+    if action.kind in {"ascend", "transcend", "consider_transcension"}:
+        reminder = relic_reset_detail(relics, relic_plan, action.kind)
+        if reminder:
+            return Action(action.kind, action.title, f"{action.reason} {reminder}", action.upgrades)
     if action.kind in {"farm", "hero"} and ascension.observation.boss_hold_seconds:
         wait = ascension.wait_detail()
         if wait:
@@ -992,9 +1039,10 @@ def _progression_action(state, events, *, observation, ascension):
         if state["transcensions"] == 0:
             why = "Босс зоны 300 побеждён. Первое Преодоление откроет чужаков."
         elif D(state["power"]) < 24:
-            runs = state.get("as_gain_runs")
-            if runs is not None and runs >= 3 and (stalled or (zone is not None and zone < 100)):
-                why = f"Завершено Вознесений с приростом древних душ в этом цикле — {runs}."
+            if ascension.ready or stalled or (zone is not None and zone < 100):
+                direct = _productive_transcension(state, events)
+                if direct:
+                    return direct
         elif stalled and zone is not None:
             # At high TP use the player's last two completed pushes in this cycle.
             previous = [e["zone"] for e in events if e["kind"] == "ascension"
@@ -1099,6 +1147,8 @@ def hero_review(state, action):
         return Check("hero", "Герои", "recommended", detail)
     if action.kind in {"ascend", "transcend"}:
         return Check("hero", "Герои", "ok", "Уровни героев сбросятся. Выполните рекомендованный сброс.")
+    if action.kind == "consider_transcension":
+        return Check("hero", "Герои", "ok", "Героев можно прокачивать дальше, если продолжите забег.")
     if action.kind == "outsiders":
         return Check("hero", "Герои", "unknown", "План героев пересчитается после прокачки чужаков.")
     stage = _hero_stage(state)
@@ -1130,6 +1180,8 @@ def _farm_status(state, observation, action, boss_hold_seconds):
         return "ok", f"Забег достиг зоны {zone}. Следующий шаг — сброс, указанный выше."
     if action.kind == "consider_ascension":
         return "ok", "Последние минуты снизили средний доход душ за забег."
+    if action.kind == "consider_transcension":
+        return "ok", "Можно продолжить этот цикл и увеличить награду за Преодоление."
     current = int(D(state["currentZoneHeight"]))
     if current + 1 < zone:
         return "recommended", f"Вы на зоне {current}. Вернитесь к продвижению на зоне {zone + 1}."
@@ -1157,6 +1209,8 @@ def _ancient_status(state, action):
     balance = D(state["heroSouls"])
     if action.kind in {"ascend", "transcend"}:
         return "ok", f"Сохраните {number(balance)} душ. Вернитесь к прокачке после сброса."
+    if action.kind == "consider_transcension":
+        return "ok", f"На балансе {number(balance)} душ. План патриархов пригодится, если продолжите цикл."
     if action.kind == "ancients":
         return "recommended", action.reason
     if action.kind in {"hero", "gilds"} and balance > 0:
@@ -1175,6 +1229,10 @@ def _ascension_status(state, ascension, action, urgency):
     reward = number(state["pending"])
     if action.kind == "transcend":
         return "ok", f"Преодоление само засчитает Вознесение и ожидаемые {reward} душ."
+    if action.kind == "consider_transcension":
+        if state.get("can_ascend") and D(state["pending"]) > 0:
+            return "ok", f"Обычное Вознесение даст {reward} душ героев для следующего забега в этом цикле."
+        return "ok", "Преодоление доступно прямо сейчас. Можно также продолжить текущий забег."
     if action.kind == "ascend":
         status, timing = urgency
         if ascension.first_run:
@@ -1254,17 +1312,21 @@ def _transcension_status(state, events, progress, action, urgency):
     if action.kind == "transcend":
         status, timing = urgency
         return status, f"{action.reason} {timing}".strip()
+    if action.kind == "consider_transcension":
+        return "recommended", action.reason
     if gain == 0:
         return "ok", "Прогноз награды за Преодоление — 0 древних душ. Сохраните текущий цикл."
     detail = f"Прогноз награды — {number(gain)} древних душ."
     if D(state["power"]) < 24:
-        count = state.get("as_gain_runs")
+        count, productive_now = _productive_runs(state)
         if count is None:
             return "unknown", detail + " Пока нет истории прироста древних душ по Вознесениям."
-        if count >= 3 and progress is None:
-            return "unknown", detail + f" Вознесений с приростом — {count}. Собираем данные о скорости забега."
-        return "ok", (detail + f" В этом цикле подтверждено Вознесений с приростом награды — {count}. "
-                      "Сохраните текущий цикл.")
+        detail += f" Завершено Вознесений с приростом награды — {count}."
+        if productive_now:
+            detail += f" С учётом текущего забега — {count + 1}."
+        if count + productive_now >= 3 and progress is None:
+            return "unknown", detail + " Собираем данные о скорости забега."
+        return "ok", detail + " Сохраните текущий цикл."
     previous = [e["zone"] for e in events if e["kind"] == "ascension"
                 and e["cycle"] == state["transcensions"] and e["zone"] > 0][-2:]
     if len(previous) < 2:
@@ -1282,6 +1344,8 @@ def _outsider_status(state, action):
         return "recommended", f"Свободно {balance} древних душ. {action.reason}"
     if action.kind == "transcend":
         return "ok", f"На балансе {balance} древних душ. Распределите души после Преодоления."
+    if action.kind == "consider_transcension":
+        return "ok", f"На балансе {balance} древних душ. План чужаков обновится, если сделаете Преодоление."
     if D(state["ancientSouls"]) == 0:
         return "ok", "Свободных древних душ — 0. Текущие уровни оставьте как есть."
     return "ok", f"Сохраните {balance} древних душ. На доступное улучшение по плану их пока не хватает."
@@ -1302,11 +1366,13 @@ def recommendation_checks(state, events, snapshots, action, *, observation=None,
         ascension_label = "Вознесение — сделайте сейчас"
     elif action.kind == "consider_ascension":
         ascension_label = "Вознесение — можно сделать сейчас"
+    elif action.kind == "consider_transcension":
+        ascension_label = "Вознесение"
     elif ascension_status == "unknown":
         ascension_label = "Вознесение"
     inventory = state.get("relic_inventory")
     relic_plan = relic_plan or plan_relics(inventory, state.get("ancients"))
-    if action.kind == "transcend" and inventory and (inventory["equipped"] or inventory["bag"]):
+    if action.kind in {"transcend", "consider_transcension"} and inventory and (inventory["equipped"] or inventory["bag"]):
         relic_check = Check("relics", "Реликвии", "ok",
                             relic_reset_detail(inventory, relic_plan, action.kind))
     else:
@@ -1316,7 +1382,8 @@ def recommendation_checks(state, events, snapshots, action, *, observation=None,
         Check("farm", "Фарм", *_farm_status(state, observation, action, ascension.observation.boss_hold_seconds)),
         Check("ancients", "Патриархи", *_ancient_status(state, action)),
         Check("ascend", ascension_label, ascension_status, ascension_detail),
-        Check("transcend", "Преодоление", *_transcension_status(state, events, progress, action, urgency)),
+        Check("transcend", "Преодоление — можно сделать сейчас" if action.kind == "consider_transcension" else "Преодоление",
+              *_transcension_status(state, events, progress, action, urgency)),
         Check("outsiders", "Чужаки", *_outsider_status(state, action)),
         relic_check,
     )

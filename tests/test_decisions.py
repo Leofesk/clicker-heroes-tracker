@@ -68,7 +68,7 @@ def test_entering_zone_300_before_beating_boss_keeps_farming():
 
 
 @pytest.mark.parametrize(("qualifying_runs", "tp", "action"), [
-    (3, "2.4373", "transcend"),
+    (3, "2.4373", "consider_transcension"),
     (0, "2.4373", "ascend"),
     (3, "24.01", "ascend"),
 ])
