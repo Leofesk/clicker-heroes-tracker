@@ -174,6 +174,7 @@ def _transcension_rewards(data, pending):
         rewards["as_banked"] = max(0, _ancient_souls(banked_total) - previous)
         if pending is not None:
             total = _soul_sum(*holdings, pending)
+            rewards["as_total_hs"] = _amount_text(total)
             reward = max(0, _ancient_souls(total) - previous)
             rewards["as_now"] = reward
             rewards["as_next_hs"] = _souls_to_next_reward(total, previous + reward + 1)
@@ -283,7 +284,7 @@ class History:
             # same balance/level. Normalize on read as well as at ingestion:
             # the pace rules also compare collection levels between timestamps.
             state = json.loads(payload, parse_float=Decimal)
-            for key in (*BALANCES, "pending", "power", "sacrificed_hs", "as_next_hs"):
+            for key in (*BALANCES, "pending", "power", "sacrificed_hs", "as_next_hs", "as_total_hs"):
                 if state.get(key) is not None:
                     state[key] = _amount_text(state[key])
             for table in ("heroes", "ancients", "outsiders"):

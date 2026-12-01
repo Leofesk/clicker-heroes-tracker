@@ -12,6 +12,7 @@ from .math_game import ANCIENTS, GAME_DATA, OUTSIDERS, affordable, idle_plan, ou
 from .purchase_plan import format_purchase_level, plan_purchases
 from .relic_plan import plan_relics
 from .run_efficiency import run_efficiency
+from .transcension_plan import repeat_run_detail
 
 
 def number(value):
@@ -955,8 +956,7 @@ def _productive_transcension(state, events, *, early=False):
                      "героев и пройти ещё один забег.")
     elif optional:
         parts.append("Можно продолжить начавшийся забег и вернуться к Преодолению позже.")
-    if state.get("as_next_hs") is not None:
-        parts.append(f"До +{gain + 1} осталось заработать {number(state['as_next_hs'])} душ героев.")
+    parts.append(repeat_run_detail(state, events, number))
     reason = " ".join(filter(None, parts))
     if optional:
         return Action("consider_transcension", f"Можно сделать Преодоление за {number(gain)} древних душ", reason)
@@ -1324,6 +1324,10 @@ def _transcension_status(state, events, progress, action, urgency):
         detail += f" Завершено Вознесений с приростом награды — {count}."
         if productive_now:
             detail += f" С учётом текущего забега — {count + 1}."
+        if count + productive_now >= 3:
+            comparison = repeat_run_detail(state, events, number)
+            if comparison:
+                detail += " " + comparison
         if count + productive_now >= 3 and progress is None:
             return "unknown", detail + " Собираем данные о скорости забега."
         return "ok", detail + " Сохраните текущий цикл."

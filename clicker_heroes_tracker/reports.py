@@ -244,7 +244,7 @@ def game_report(snapshots, events, *, action=None, upgrade=None, relic_plan=None
     fields = ("currentZoneHeight", "zone_record", "run_zone", "cycle_zone_record", "heroSouls", "pending", "primalSouls",
               "ancientSouls", "ancientSoulsTotal", "rubies", "gold", "power", "ascensions", "transcensions",
               "run_number", "run_started_ms", "play_seconds", "can_ascend", "can_transcend", "as_now", "as_banked",
-              "as_gain_runs", "as_at_run_start", "sacrificed_hs", "as_next_hs")
+              "as_gain_runs", "as_at_run_start", "sacrificed_hs", "as_next_hs", "as_total_hs")
     safe = {k: state[k] for k in fields if k in state}
     relics = state.get("relic_inventory")
     if relics is not None:
