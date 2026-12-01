@@ -345,11 +345,14 @@ def status_badge(status):
     return f'<span class="ch-dot" role="img" aria-label="{name}" title="{name}">{icon}</span>'
 
 
-def show_checks(checks, inventory, relic_plan):
+def show_checks(checks, inventory, relic_plan, *, optional_hero=False):
     rows = []
     for check in checks:
         attention = check.status != "ok"
         detail = f"<p>{escape(check.detail)}</p>" if attention or check.kind == "gilds" else ""
+        if optional_hero and check.kind == "hero":
+            detail = (f'<details class="ch-upgrade"><summary>Расчёт покупки</summary>'
+                      f'<p>{escape(check.detail)}</p></details>')
         if attention and check.kind == "relics":
             detail += relic_items_html(inventory, relic_plan, fold=True)
         hint = f'<small aria-hidden="true">{STATUS["unknown"][1]}</small>' if check.status == "unknown" else ""
@@ -386,7 +389,7 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
     inventory = state.get("relic_inventory")
     priority = {"critical": 0, "recommended": 1, "unknown": 2, "ok": 3}
     overall = min((check.status for check in checks), key=priority.get)
-    if overall == "unknown" and action.kind == "farm":
+    if overall == "unknown" and action.kind in {"farm", "optional_hero"}:
         overall = "continue"
     now = datetime.now(timezone.utc).timestamp()
     stale = not save_available or now - observed > 120
@@ -431,7 +434,8 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
         if not stale:
             st.subheader("Рекомендации по сохранению")
         primary_check = {"consider_ascension": "ascend", "consider_transcension": "transcend"}.get(action.kind, action.kind)
-        show_checks(sorted(checks, key=lambda c: (c.kind != primary_check, priority[c.status])), inventory, relic_plan)
+        show_checks(sorted(checks, key=lambda c: (c.kind != primary_check, priority[c.status])), inventory, relic_plan,
+                    optional_hero=action.kind == "optional_hero")
     with st.expander("Как выбран совет · правила и источники"):
         if ascension.first_run:
             st.markdown("**Первый забег после Преодоления.** В начале забега трекер сравнивает, сколько урона "
@@ -439,7 +443,9 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
                         "от первобытного босса после зоны 100 и проверяет доступность способности Аменхотепа. "
                         "У рекорда забега за 15 минут активной игры должно прибавиться не больше одной зоны "
                         "и не больше 1% награды. Покупки уровней входят в эти 15 минут.")
-        st.markdown("**Темп героя.** За 5 минут трекер проверяет пройденные зоны и награду. Если пройдено не больше "
+        st.markdown("**Темп героя.** Если два интервала подряд у рекорда проходят хотя бы по два босса в минуту, "
+                    "покупку можно отложить. Цена и выигрыш в уроне видны в строке «Герои». "
+                    "За 5 минут трекер проверяет пройденные зоны и награду. Если пройдено не больше "
                     "одной новой зоны и прибавилось не больше 1% награды, он ищет доступное усиление. "
                     "Позолота основного героя запускает отсчёт заново. Если основной герой определён, "
                     "позолота остальных героев сохраняет накопленное время. "

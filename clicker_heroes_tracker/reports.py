@@ -279,6 +279,8 @@ def game_report(snapshots, events, *, action=None, upgrade=None, relic_plan=None
               "события": [{k: e[k] for k in event_fields} for e in events]}
     if action:
         report["совет_на_момент_сохранения"] = {"действие": action.title, "почему": action.reason}
+        if action.kind == "optional_hero":
+            report["совет_на_момент_сохранения"]["покупка_по_желанию"] = action.purchase_detail
     if relics is not None and "pieces" in relics and (action is None or action.kind != "transcend"):
         plan = relic_plan or plan_relics(relics, state.get("ancients"))
         report["реликвии_для_idle"] = {

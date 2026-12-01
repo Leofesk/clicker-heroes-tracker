@@ -48,6 +48,8 @@ class RecommendationJournal(RotatingFileHandler):
             "checks": [{"kind": c.kind, "status": c.status, "label": c.label,
                         **({"detail": c.detail} if c.status != "ok" or c.kind == "gilds" else {})} for c in checks],
         }
+        if action.kind == "optional_hero":
+            entry["action"]["purchase_detail"] = action.purchase_detail
         # The cached tracker is shared by browser tabs. Keep the comparison and write together.
         with self.lock:
             if entry == self.previous:

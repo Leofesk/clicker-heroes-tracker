@@ -6,6 +6,7 @@ from itertools import groupby
 from operator import itemgetter
 
 from .gild_plan import TRANSFER_PRICE, best_gild_transfer
+from .hero_pace import sustained_boss_progress
 from .hero_damage import (BASE_DAMAGE, EARLY_HIRE_COSTS, HERO_PRICES, effective_ancient_level,
                           normalized_hero_damage, normalized_team_damage, supports_damage_comparison)
 from .math_game import ANCIENTS, GAME_DATA, OUTSIDERS, affordable, idle_plan, outsider_cost, outsider_plan
@@ -32,6 +33,7 @@ class Action:
     title: str
     reason: str
     upgrades: tuple = ()
+    purchase_detail: str = ""
 
 
 # The initial e12 gild-chart stages have a single damage hero. The later
@@ -1036,9 +1038,9 @@ def next_action(state, events, snapshots, *, observation=None, ascension=None, r
     if action.kind == "farm" and ascension.first_run_payoff and state.get("can_ascend") is False:
         return action  # Gold is being saved for the first Ascension.
     if relics and relics["bag"]:
-        if action.kind == "farm" and relic_plan.moves:
+        if action.kind in {"farm", "optional_hero"} and relic_plan.moves:
             return Action("relics", relic_plan.title, relic_plan.detail)
-        if (action.kind == "farm" and "pieces" not in relics
+        if (action.kind in {"farm", "optional_hero"} and "pieces" not in relics
                 and relics["equipped"] < relics["capacity"] and not observation.stalled):
             return Action("relics", "Наденьте реликвию из сумки",
                           f"Занято мест экипировки — {relics['equipped']} из {relics['capacity']}. "
@@ -1101,8 +1103,12 @@ def _progression_action(state, events, *, observation, ascension):
         gilds = gild_review(state, GAME_DATA, hero, observation=observation)
         if gilds.status == "recommended":
             return Action("gilds", gilds.label, gilds.detail)
+    fast_progress = None
     if hero and (boss_plan is None or hero.kind == "hero"):
-        return hero
+        if hero.kind == "hero" and boss_plan is None:
+            fast_progress = sustained_boss_progress(ascension.observation)
+        if fast_progress is None:
+            return hero
     ancient_plan = plan_ancients(state, balance)
     if ancient_plan[1] > 0:
         purchases = plan_purchases(state, balance, ancient_plan).purchases
@@ -1128,6 +1134,14 @@ def _progression_action(state, events, *, observation, ascension):
         return Action("farm", title, ascension.reason())
     if boss_plan:
         return boss_plan
+    if fast_progress:
+        elapsed, zones = fast_progress
+        minutes, seconds = divmod(elapsed, 60)
+        duration = f"{minutes} мин" + (f" {seconds} с" if seconds else "")
+        return Action("optional_hero", "Продолжайте продвижение",
+                      f"За {duration} пройдено зон — {zones}. Пока боссы проходят в таком темпе, "
+                      "можно оставить текущего героя. В строке «Герои» есть расчёт покупки на имеющееся золото.",
+                      hero.upgrades, f"{hero.title}. {hero.reason}")
     held = ascension.observation.boss_hold_seconds
     if held:
         minutes, seconds = divmod(held, 60)
@@ -1166,6 +1180,9 @@ class Check:
 
 
 def hero_review(state, action):
+    if action.kind == "optional_hero":
+        name, level = action.upgrades[0]
+        return Check("hero", f"Герои · {name} → {number(level)} по желанию", "ok", action.purchase_detail)
     if action.kind == "hero" or (action.kind == "farm" and action.upgrades):
         stage = _hero_stage(state)
         if stage is None or action.upgrades[0][0] != stage[2] or action.kind == "farm":
@@ -1195,6 +1212,8 @@ def hero_review(state, action):
 
 def _farm_status(state, observation, action, boss_hold_seconds):
     progress = observation.progress
+    if action.kind == "optional_hero":
+        return "ok", action.reason
     if action.kind == "hero":
         detail = "После покупки уровней включите продвижение и попробуйте ближайшего босса."
         if progress is not None and progress[1] <= 1:
