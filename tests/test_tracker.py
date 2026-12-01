@@ -64,6 +64,20 @@ def test_generated_steam_save_from_discovery_to_history(local_reader, monkeypatc
     assert read_state(decode(exported)) == state
 
 
+def test_hero_personal_multiplier_is_optional_and_enriches_legacy_snapshot(local_reader):
+    _, example, history, _ = local_reader
+    raw_hero = {"level": 200, "epicLevel": 4}
+    example["heroCollection"] = {"heroes": {"28": raw_hero}}
+    history.ingest(example, 1000)
+    raw_hero.update(upgradeDamageMultiplier="2.00e1", damageMultiplier="123456789", customName="private")
+    history.ingest(example, 1000)
+    snapshots, _ = history.read()
+    assert len(snapshots) == 1
+    assert snapshots[0][1]["heroes"]["28"] == {"level": "200", "epicLevel": "4", "upgradeDamageMultiplier": "20"}
+    raw_hero["upgradeDamageMultiplier"] = "invalid"
+    assert "upgradeDamageMultiplier" not in read_state(example)["heroes"]["28"]
+
+
 def test_discovery_searches_only_supported_game_paths(tmp_path, monkeypatch):
     home = tmp_path / "home"
     programs = tmp_path / "applications"

@@ -15,8 +15,8 @@ def test_affordable_hero_milestone_precedes_ordinary_ascension():
     snapshots = samurai_run()
     state = snapshots[-1][1]
     action = next_action(state, [], snapshots)
-    assert action.kind == "hero" and "Самурай в маске" in action.title and "1500" in action.title
-    assert "200" in action.reason and "1.7005e50" in action.reason and "×4" in action.reason
+    assert action.kind == "hero" and action.upgrades == (("Самурай в маске", 1508),)
+    assert "200" in action.reason and "2.9217e50" in action.reason and "Аменхотеп" in action.reason
     assert hero_review(state, action).status == "recommended"
     statuses = {c.kind: c for c in recommendation_checks(state, [], snapshots, action)}
     assert statuses["ascend"].status not in {"recommended", "critical"}
@@ -107,10 +107,11 @@ def test_hero_price_and_route_limits():
     assert hero_upgrade(state) is None
     state["heroes"]["7"]["level"] = "999"
     state["gold"] = "1e35"
-    assert "1000" in hero_upgrade(state).title
+    assert hero_upgrade(state).upgrades == (("Самурай в маске", 1002),)
     state["gold"] = "1e78"
     state["heroes"]["28"] = {"level": "200", "epicLevel": "0"}
-    assert "Атлас" in hero_upgrade(state).title
+    purchase = hero_upgrade(state)
+    assert "Самурай в маске" in purchase.title and "Атлас" in purchase.reason
     state["gold"] = "1e280"
     assert hero_upgrade(state) is None
 
@@ -130,17 +131,18 @@ def test_one_more_damage_milestone_is_worth_buying_at_a_wall():
     assert action.kind == "hero" and "1525" in action.title
 
 
-def test_atlas_becomes_the_carry_when_his_725th_level_is_affordable():
+def test_atlas_competes_with_the_developed_samurai_when_his_725th_level_is_affordable():
     state = samurai_run()[-1][1]
     state["heroes"]["7"]["level"] = "2350"
     state["heroes"]["28"] = {"level": "0", "epicLevel": "1"}
     state["gold"] = "1e77"  # Enough to hire Atlas, below his level 725 price.
     purchase = hero_upgrade(state, stalled=True)
-    assert purchase.upgrades == (("Самурай в маске", 2400),)
+    assert purchase.upgrades == (("Самурай в маске", 2411),)
     state["gold"] = "3e77"
     purchase = hero_upgrade(state)
-    assert "Наймите" in purchase.title and "Атлас" in purchase.title and "725" in purchase.title
-    assert "×5" in purchase.reason
+    assert purchase.upgrades == (("Самурай в маске", 2427),)
+    assert "«Аменхотеп», уровень 2039" in purchase.reason
+    assert "личному урону" not in purchase.reason
 
 
 def test_dogcog_makes_lilin_switch_affordable_before_the_boss():

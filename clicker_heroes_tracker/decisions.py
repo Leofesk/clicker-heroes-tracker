@@ -5,6 +5,8 @@ from decimal import Decimal as D, InvalidOperation, localcontext
 from itertools import groupby
 from operator import itemgetter
 
+from .hero_damage import (BASE_DAMAGE, EARLY_HIRE_COSTS, HERO_PRICES, effective_ancient_level,
+                          normalized_hero_damage, normalized_team_damage, supports_damage_comparison)
 from .math_game import ANCIENTS, GAME_DATA, OUTSIDERS, affordable, idle_plan, outsider_cost, outsider_plan
 from .purchase_plan import format_purchase_level, plan_purchases
 from .relic_plan import plan_relics
@@ -29,17 +31,6 @@ class Action:
     upgrades: tuple = ()
 
 
-# Steam build 6144, heroes with automatic damage before Dread Knight.
-EARLY_HIRE_COSTS = {str(hero_id): D(price) for hero_id, price in enumerate((
-    "50", "250", "1000", "4000", "20000", "1e5", "4e5", "2.5e6", "1.5e7",
-    "1e8", "8e8", "6.5e9", "5e10", "4.5e11", "4e12", "3.6e13", "3.2e14",
-    "2.7e15", "2.4e16", "3e17", "9e18", "3.5e20", "1.4e22", "4.2e24", "2.1e27",
-), start=2)}
-EARLY_BASE_DPS = {
-    key: (price / 10 * (1 - D(".0188") * min(int(key), 14)) ** int(key)).to_integral_value(rounding="ROUND_CEILING")
-    for key, price in EARLY_HIRE_COSTS.items()
-}
-HERO_PRICES = {**EARLY_HIRE_COSTS, **{str(i): D(10) ** (55 + 15 * (i - 28)) for i in range(28, 41)}}
 # The initial e12 gild-chart stages have a single damage hero. The later
 # Wepwawet/Betty rotation needs separate rules.
 HERO_STAGES = [
@@ -50,11 +41,7 @@ HERO_STAGES = [
 
 def _hero_price_factor(state):
     # Steam's HeroCostFormula1 applies Dogcog to the whole purchase.
-    dogcog = D(state.get("ancients", {}).get("11", {}).get("level", 0))
-    inventory = state.get("relic_inventory") or {}
-    for piece in inventory.get("pieces", ()):
-        if piece["slot"] <= inventory["capacity"]:
-            dogcog += D(piece["bonuses"].get("19", 0))
+    dogcog = effective_ancient_level(state, "11", "19")
     return D("0.0000000001") + D("0.9999999999") * (-dogcog / 100).exp()
 
 
@@ -98,7 +85,8 @@ def _first_run_hero(state):
     best = None
     upcoming = None
     price_factor = _hero_price_factor(state)
-    for hero_id, base_dps in EARLY_BASE_DPS.items():
+    for hero_id in EARLY_HIRE_COSTS:
+        base_dps = BASE_DAMAGE[hero_id]
         if hero_id not in heroes:
             continue
         entry = heroes[hero_id]
@@ -163,6 +151,56 @@ def _first_run_hero(state):
                   ((name, D(target)),))
 
 
+def _compare_hero_purchases(state, route_id):
+    """Compare the route hero with already developed damage heroes on the same budget."""
+    heroes = state["heroes"]
+    if not supports_damage_comparison(state):
+        return None
+    last_id = max(27, int(route_id))
+    candidates = [key for key, entry in heroes.items() if key in HERO_PRICES and int(key) <= last_id
+                  and (key == route_id or D(entry["level"]) >= 200)]
+    if len(candidates) < 2:
+        return None
+    gold, factor = D(state["gold"]), _hero_price_factor(state)
+    options = []
+    for key in candidates:
+        current = int(D(heroes[key]["level"]))
+        # Even with maximum Dogcog discount level 10000 costs more than the
+        # route's upper limit of 1e280 gold. Price the whole affordable purchase.
+        levels = range(current + 1, 10001)
+        target = current + bisect_right(levels, gold, key=lambda end: _hero_levels_cost(key, current, end, factor))
+        gain = normalized_hero_damage(state, key, target) - normalized_hero_damage(state, key)
+        options.append((gain, key, current, target))
+    options.sort(key=lambda option: option[0], reverse=True)
+    best_gain, key, current, target = options[0]
+    if best_gain <= 0 or all(start // 25 == end // 25 for _, _, start, end in options):
+        return None
+    second_gain, other, _, other_level = options[1]
+    total = normalized_team_damage(state)
+    if not total:
+        return None
+
+    def damage_gain(gain):
+        fraction = gain / total
+        if fraction < D(".01"):
+            return f"+{fraction * 100:.3g}%"
+        return f"×{number(1 + fraction)}"
+
+    name = GAME_DATA["heroes"][key]
+    cost = _hero_levels_cost(key, current, target, factor)
+    title = (f"Поднимите уровень героя «{name}» до {target}" if current else
+             f"Наймите героя «{name}» и поднимите его до уровня {target}")
+    detail = (f"Уровень {current} → {target} за {number(cost)} золота. На балансе {number(gold)}. "
+              f"Оценка изменения общего автоурона — {damage_gain(best_gain)}. "
+              f"Следующий по урону вариант на тот же баланс — «{GAME_DATA['heroes'][other]}», "
+              f"уровень {other_level} ({damage_gain(second_gain)}). ")
+    if any("upgradeDamageMultiplier" not in entry for entry in heroes.values() if D(entry["level"]) > 0):
+        detail += "Личные улучшения оценены по текущим уровням героев."
+    else:
+        detail += "Учтены уже купленные личные улучшения и текущая позолота."
+    return Action("hero", title, detail, ((name, D(target)),))
+
+
 def hero_upgrade(state, *, stalled=False):
     stage = _hero_stage(state)
     if stage is None:
@@ -183,6 +221,9 @@ def hero_upgrade(state, *, stalled=False):
             break
         price = _hero_levels_cost(hero_id, current, target, price_factor)
         if price <= gold:
+            compared = _compare_hero_purchases(state, hero_id)
+            if compared:
+                return compared
             title = (f"Наймите героя «{hero}» и поднимите его до уровня {target}" if current == 0
                      else f"Поднимите уровень героя «{hero}» до {target}")
             zone = state.get("run_zone")
@@ -253,6 +294,10 @@ def _boss_hero_plan(state, income):
         target = milestones[affordable_count - 1]
     price = milestone_cost(target)
     zone = state["run_zone"]
+    compared = _compare_hero_purchases(state, hero_id)
+    if compared:
+        return Action("hero", compared.title, f"{compared.reason} После покупки повторите босса зоны {zone + 1}.",
+                      compared.upgrades)
     choice = ((name, D(target)),)
     price_note = (f"«{name}», уровень {current} → {target}. Для покупки нужно до {number(price)} золота, "
                   f"на балансе {number(gold)}.")
@@ -278,6 +323,9 @@ def _hero_changed(old, later):
             continue
         earlier_level = int(D(before.get("level", 0)))
         level = int(D(after.get("level", 0)))
+        if ("upgradeDamageMultiplier" in before and "upgradeDamageMultiplier" in after
+                and before["upgradeDamageMultiplier"] != after["upgradeDamageMultiplier"] and level > 0):
+            return True
         early_purchase = (hero_id in EARLY_HIRE_COSTS and is_first_run_after_transcension(later)
                           and max(earlier_level, level) < 200 and earlier_level != level)
         if early_purchase or (max(earlier_level, level) >= 200 and earlier_level // 25 != level // 25):

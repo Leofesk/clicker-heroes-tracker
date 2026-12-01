@@ -175,6 +175,10 @@ def read_state(data):
                 for key, entry in data[outer][inner].items()}
 
     heroes = collection("heroCollection", "heroes", "level", "epicLevel")
+    for key, entry in data["heroCollection"]["heroes"].items():
+        personal = _nonnegative(entry.get("upgradeDamageMultiplier"))
+        if personal and personal >= 1:
+            heroes[str(int(key))]["upgradeDamageMultiplier"] = _amount_text(personal)
     total_levels = sum((D(hero["level"]) for hero in heroes.values()), D(0))
     level_reward = (total_levels / 2000).to_integral_value(rounding="ROUND_FLOOR")
     # highestFinishedZone resets on ascension; highestFinishedZonePersist does not.
@@ -230,6 +234,10 @@ def _contains_snapshot(full, other):
             return False
         if full[key] == value:
             continue
+        if (key == "heroes" and value.keys() == full[key].keys()
+                and all(all(full[key][hero].get(field) == amount for field, amount in entry.items())
+                        for hero, entry in value.items())):
+            continue
         if (key == "relic_inventory" and isinstance(value, dict) and "pieces" not in value
                 and isinstance(full[key], dict) and "pieces" in full[key]
                 and all(field in full[key] and full[key][field] == v for field, v in value.items())):
@@ -269,7 +277,7 @@ class History:
                     state[key] = _amount_text(state[key])
             for table in ("heroes", "ancients", "outsiders"):
                 for entry in state.get(table, {}).values():
-                    for field in ("level", "epicLevel"):
+                    for field in ("level", "epicLevel", "upgradeDamageMultiplier"):
                         if field in entry:
                             entry[field] = _amount_text(entry[field])
             for key, value in state.items():
