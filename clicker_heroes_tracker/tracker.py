@@ -181,6 +181,18 @@ def _transcension_rewards(data, pending):
     return rewards
 
 
+def _unopened_gilds(data):
+    record = _nonnegative(data.get("highestFinishedZonePersist"))
+    claimed = _nonnegative(data.get("epicHeroReceivedUpTo"))
+    if record is None or claimed is None or record != int(record) or claimed != int(claimed):
+        return None
+    # The first award is at 100. Some saves start the counter below 90.
+    last = max(90, int(claimed))
+    if last % 10 or last > max(90, int(record)):
+        return None
+    return max(0, int(record) // 10 - last // 10)
+
+
 def read_state(data):
     def collection(outer, inner, *fields):
         return {str(int(key)): {f: _amount_text(entry.get(f, 0)) for f in fields}
@@ -215,6 +227,9 @@ def read_state(data):
         run_number=_whole_or_none(data.get("numAscensionsThisTranscension")),
         play_seconds=_whole_or_none(data.get("totalPlayTime")),
     )
+    unopened = _unopened_gilds(data)
+    if unopened is not None:
+        state["unopened_gilds"] = unopened
     state["can_ascend"] = _can_ascend(data, heroes, D(state["gold"]))
     state["can_transcend"] = state["transcensions"] > 0 or state["zone_record"] >= 300
     pending_known = "primalSouls" in data and all("level" in h for h in data["heroCollection"]["heroes"].values())

@@ -10,7 +10,7 @@ import streamlit as st
 
 from clicker_heroes_tracker.calculator_ui import ancient_purchases_html
 from clicker_heroes_tracker.dashboard_card import decision_card_html
-from clicker_heroes_tracker.decisions import (assess_ascension, gild_review, gild_target, hero_review, last_upgrade_outcome,
+from clicker_heroes_tracker.decisions import (assess_ascension, at_boss_wall, gild_review, gild_target, hero_review, last_upgrade_outcome,
                        next_action, number as pretty, observe_run, plan_ancients, recommendation_checks, relic_reset_detail)
 from clicker_heroes_tracker.math_game import ANCIENTS, GAME_DATA as GAME, OUTSIDERS, format_power, outsider_plan
 from clicker_heroes_tracker.outsider_checklist import outsider_plan_html
@@ -238,6 +238,8 @@ def show_overview(observed, state, action, inventory, relic_plan):
                                  ("ancients", "Патриархи", ANCIENTS),
                                  ("outsiders", "Чужаки", OUTSIDERS)):
         st.subheader(title)
+        if field == "heroes" and "unopened_gilds" in state:
+            st.caption(f"Неоткрытая позолота — {pretty(state['unopened_gilds'])} шт.")
         st.dataframe([{"Имя": names.get(k, names.get(int(k), f'ID {k}')),
                        "Уровень": pretty(v["level"]),
                        **({"Позолота": pretty(v["epicLevel"])} if field == "heroes" else {})}
@@ -309,6 +311,8 @@ def show_outsider_calculator(state, *, visible):
 
 
 def show_gild_calculator(state, gilds):
+    if "unopened_gilds" in state:
+        st.metric("Неоткрытая позолота", pretty(state["unopened_gilds"]))
     target = gild_target(state, GAME)
     if target:
         hero, required, level, moved = target
@@ -405,6 +409,10 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
                 else "награда осталась прежней")
         reason = (f"За {duration(income.elapsed)} {gain}. Заберите души и поднимите "
                   f"уровень патриарха «{ANCIENTS[5]}» до {pretty(ascension.after_level)} по Idle-плану.")
+        if action.rate_note:
+            reason = action.rate_note + " " + reason
+        elif at_boss_wall(state, observation):
+            reason += " Надёжного сравнения двух темпов нет. Решение по правилу 15 минут."
         progress_note = ascension.resumed_progress_note()
         if progress_note:
             reason += " " + progress_note
@@ -454,13 +462,27 @@ def show_recommendations(observed, state, events, snapshots, observation, ascens
                     "Он учитывает весь этот период, включая покупки уровней и переносы позолоты. Если прирост не превышает "
                     f"1% от награды в конце окна, трекер сравнивает целевые уровни патриарха «{ANCIENTS[5]}» на текущий баланс и на баланс "
                     "после сброса. Когда вторая цель минимум вдвое выше первой и способность Аменхотепа доступна, "
-                    "совет — **«Сделайте Вознесение»**, даже при продвижении по зонам. "
+                    "по умолчанию пора вознестись. При остановке у босса трекер проверяет альтернативу. "
+                    "Если прогноз после покупки героя выше темпа нового забега более чем на 20%, "
+                    "он предлагает купить уровни и даёт пять минут на проверку. "
                     "Раньше этого срока может появиться вариант **«Можно вознестись сейчас»**. "
                     "Он учитывает остановки у боссов и замедление на обычной зоне. Если доход за последние пять минут "
                     "в душах за час опустился ниже среднего с начала забега, карточка показывает оба темпа и выгоду сброса. "
                     "Пауза в игре, новый забег "
                     "или разрыв записей больше двух минут начинают новый отсчёт. Пороги выбраны для трекера. "
                     "[Руководство Playsaurus по Вознесению](https://blog.clickerheroes.com/when-to-ascend-in-clicker-heroes/)")
+        st.markdown("**Прогноз душ в час.** Для героя берём прирост за пять минут после похожих покупок "
+                    "у боссов в пределах 750 зон. Для нового забега берём медианное время от сброса "
+                    "до повторного заработка прежней награды, включая разгон. Нужно хотя бы пять "
+                    "покупок и два забега без перерыва. Души, доступные уже сейчас, в прирост не входят. "
+                    "Если золота на покупку мало, сравниваем текущий темп с новым забегом.")
+        st.markdown("**Позолота.** С зоны 100 каждые десять новых зон дают награду. Трекер сравнивает "
+                    "рекорд цикла с последней зоной получения позолоты. Пока боссы проходятся быстро, копите награды. "
+                    "Ориентир для открытия — 5% урона основного героя или 3% при замедлении. "
+                    "После пяти минут у одного босса стоит открыть даже одну награду. "
+                    "После автосохранения он проверяет получателей, стоимость переноса и прирост урона. "
+                    "Для старых снимков без счётчика доступна только оценка. Перед Вознесением при близком "
+                    "рубеже Гога или Упуаута возможна одна дополнительная попытка до трёх минут.")
         st.markdown("Первое Преодоление открывается после босса зоны 300. При силе ниже 24% трекер "
                     "считает забеги, поднявшие награду в древних душах. Преодоление само забирает ожидающие души, "
                     "поэтому текущий забег тоже входит в сравнение. После третьего результативного забега "
@@ -590,7 +612,7 @@ def dashboard(path, history, reader, journal, through, save_available):
     inventory = state.get("relic_inventory")
     relic_plan = plan_relics(inventory, state.get("ancients"))
     action = next_action(state, events, snapshots, observation=observation, ascension=ascension, relic_plan=relic_plan)
-    gilds = gild_review(state, GAME, action, observation=observation)
+    gilds = gild_review(state, GAME, action, observation=observation, income=ascension.observation)
     upgrade = last_upgrade_outcome(snapshots)
     advice, timeline, overview, calculators, export = st.tabs(
         ["Что делать сейчас", "Аналитика", "Обзор", "Калькуляторы", "Экспорт"],

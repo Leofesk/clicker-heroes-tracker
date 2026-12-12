@@ -42,11 +42,24 @@ def effective_ancient_level(state, ancient_id, relic_bonus_id):
                       if piece["slot"] <= inventory["capacity"])
 
 
+def late_damage_pair(state):
+    """Compare owned Gog and Wepwawet with their actual personal upgrades."""
+    heroes = state["heroes"]
+    return (D(state["gold"]) < D("1e500")
+            and D(heroes.get("40", {}).get("level", 0)) >= 5000
+            and all("upgradeDamageMultiplier" in heroes.get(key, {}) for key in ("39", "40"))
+            and not any(int(key) > 40 and D(entry["level"]) for key, entry in heroes.items()))
+
+
 def supports_damage_comparison(state):
     # The Wepwawet/Betty rotation and subsequent heroes use other upgrades.
     heroes = state["heroes"]
     return (D(heroes.get("40", {}).get("level", 0)) < 1500
             and all(key in HERO_PRICES or key == "1" or not D(entry["level"]) for key, entry in heroes.items()))
+
+
+def gild_multiplier_step(state):
+    return D(".5") + D(".02") * effective_ancient_level(state, "28", "7")
 
 
 def normalized_hero_damage(state, hero_id, level=None, gilds=None):
@@ -70,7 +83,7 @@ def normalized_hero_damage(state, hero_id, level=None, gilds=None):
     fours = max(0, level // 25 - 7 - thousands - fives)
     milestones = D(4)**fours * D(5)**fives * D(10)**thousands
     gilds = D(entry.get("epicLevel", 0)) if gilds is None else D(gilds)
-    gild_bonus = 1 + gilds * (D(".5") + D(".02") * effective_ancient_level(state, "28", "7"))
+    gild_bonus = 1 + gilds * gild_multiplier_step(state)
     return BASE_DAMAGE[hero_id] * level * personal * milestones * gild_bonus
 
 

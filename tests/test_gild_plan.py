@@ -30,6 +30,75 @@ def test_partial_chiron_transfer_fits_the_balance_and_requires_a_boss_wall():
         assert next_action(elsewhere[-1][1], [], elsewhere).kind != "gilds"
 
 
+def test_claim_then_recalculate_real_recipients_without_waiting_for_a_wall():
+    heroes = {"7": {"level": "2000", "epicLevel": "50", "upgradeDamageMultiplier": "20"},
+              "20": {"level": "150", "epicLevel": "0"}}
+    saves = run_history(offsets=[0], heroes=heroes, unopened_gilds=3, heroSouls="160", gold="1e50",
+                        ancients={"5": {"level": "2000"}, "16": {"level": "4000000"}})
+    state = saves[-1][1]
+    action = next_action(state, [], saves)
+    assert "Откройте позолоту" in action.title and "3 шт." in action.title
+    assert "Самурай" in action.reason
+    state["unopened_gilds"] = 0
+    heroes["7"]["epicLevel"] = "51"
+    heroes["20"]["epicLevel"] = "2"
+    action = next_action(state, [], saves)
+    assert action.kind == "gilds" and "2 из 2" in action.reason and "160 душ" in action.reason
+    state["heroSouls"] = "0"
+    assert next_action(state, [], saves).kind != "gilds"
+    heroes["20"]["epicLevel"] = "0"
+    heroes["7"]["epicLevel"] = "53"
+    assert gild_review(state, GAME_DATA, None).status == "ok"
+
+
+@pytest.mark.parametrize(("unopened", "zones", "status"), [
+    (3, [500, 501, 502, 503, 504, 505], "ok"),
+    (20, [500] * 6, "ok"),
+    (21, [500] * 6, "recommended"),
+    (21, [500, 501, 502, 503, 504, 505], "ok"),
+    (33, [500, 501, 502, 503, 504, 505], "ok"),
+    (34, [500, 501, 502, 503, 504, 505], "recommended"),
+    (40, [500, 510, 520, 530, 540, 550], "ok"),
+    (1, [504] * 6, "critical"),
+])
+def test_batch_gild_thresholds_follow_damage_and_pace(unopened, zones, status):
+    saves = run_history(zones=zones, unopened_gilds=unopened, gold="1e50",
+                        heroes={"7": {"level": "2000", "epicLevel": "670"}})
+    state = saves[-1][1]
+    action = next_action(state, [], saves)
+    check = gild_review(state, GAME_DATA, action, observation=observe_run(state, saves))
+    assert check.status == status
+    assert (action.kind == "gilds") == (status != "ok")
+    if unopened == 3:
+        assert "0,45 %" in check.detail and "21 шт." in check.detail and "34 шт." in check.detail
+    if unopened == 40:
+        assert "быстро" in check.detail
+
+
+def test_batch_adjusts_to_new_gild_count_and_uses_uninterrupted_boss_timer():
+    saves = run_history(zones=[504] * 6, unopened_gilds=3, gold="1e50",
+                        heroes={"7": {"level": "2000", "epicLevel": "1000"}})
+    state = saves[-1][1]
+    state["heroes"] = {"7": {"level": "2025", "epicLevel": "1000"}}
+    pace = observe_run(state, saves)
+    assert pace.elapsed == 0
+    assert "31 шт." in gild_review(state, GAME_DATA, None, observation=pace).detail
+    assert next_action(state, [], saves).kind == "gilds"
+
+
+def test_small_batch_does_not_hide_a_large_transfer_to_the_new_carry():
+    heroes = {"7": {"level": "2000", "epicLevel": "100", "upgradeDamageMultiplier": "20"},
+              "20": {"level": "150", "epicLevel": "1"}}
+    saves = run_history(offsets=[0], heroes=heroes, unopened_gilds=1, heroSouls="8000", gold="1e50",
+                        ancients={"5": {"level": "2000"}, "16": {"level": "4000000"}})
+    state = saves[-1][1]
+    assert gild_review(state, GAME_DATA, None).status == "ok"
+    heroes["20"]["epicLevel"] = "50"
+    action = next_action(state, [], saves)
+    assert "Перенесите" in action.title and "24 из 50" in action.reason
+    assert "накоплено 1 шт." in action.reason
+
+
 @pytest.mark.parametrize(("initial", "soul_factor", "per_gild", "donors", "limit"), [
     (100, 800, 40, [(10, 4), (0, 3)], 7),  # An interior maximum; buying all costs too much DPS.
     (500, 300, 10, [(200, 1), (0, 2)], 3),  # Losing a strong donor can outweigh the whole move.

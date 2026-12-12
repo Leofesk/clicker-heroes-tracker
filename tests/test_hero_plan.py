@@ -11,6 +11,31 @@ def samurai_run(**kwargs):
     return run_history(heroes=heroes, gold="3e50", **kwargs)
 
 
+def test_late_boss_uses_actual_levels_and_keeps_reset_priority():
+    heroes = {"39": {"level": "200", "upgradeDamageMultiplier": "14", "epicLevel": "0"},
+              "40": {"level": "6550", "upgradeDamageMultiplier": "10.5", "epicLevel": "500"}}
+    saves = run_history(zones=[6204] * 16, offsets=range(0, 901, 60), heroes=heroes, gold="1e428")
+    state = saves[-1][1]
+    early = [(stamp, dict(snapshot, can_ascend=False)) for stamp, snapshot in saves[:6]]
+    wait = next_action(early[-1][1], [], early)
+    assert wait.kind == "farm" and wait.upgrades == (("Упуаут", 6575),)
+    assert "Осталось накопить" in wait.reason
+    assert gild_target(state, GAME_DATA)[0] == "Упуаут"
+    for _, snapshot in saves:
+        snapshot["gold"] = "3e429"
+    buy = next_action(saves[5][1], [], saves[:6])
+    assert buy.kind == "hero" and buy.upgrades == wait.upgrades
+    upgraded = {**state, "gold": "0", "heroes": {**heroes, "40": {**heroes["40"], "level": "6575"}}}
+    outcome = last_upgrade_outcome([saves[-2], (saves[-1][0], upgraded)])
+    assert outcome and outcome.after_level == 6575
+    assert gild_target(upgraded, GAME_DATA)[0] == "Упуаут"
+    assert next_action(state, [], saves).kind == "ascend"
+    heroes["39"]["level"] = "7200"
+    assert gild_target(state, GAME_DATA)[0] == "Гог"
+    heroes["41"] = {"level": "1", "epicLevel": "0"}
+    assert not next_action(saves[5][1], [], saves[:6]).upgrades
+
+
 def test_affordable_hero_milestone_precedes_ordinary_ascension():
     snapshots = samurai_run()
     state = snapshots[-1][1]

@@ -3,6 +3,8 @@ from copy import deepcopy
 import pytest
 
 from clicker_heroes_tracker.relic_plan import plan_relics
+from clicker_heroes_tracker.decisions import next_action, recommendation_checks
+from .scenarios import run_history
 
 
 def piece(slot, bonuses, *, name=None, rarity=2, known=True, protected=False):
@@ -12,6 +14,17 @@ def piece(slot, bonuses, *, name=None, rarity=2, known=True, protected=False):
 
 def inventory(*pieces):
     return {"capacity": 4, "complete": True, "pieces": list(pieces)}
+
+
+def test_swap_stays_in_checklist_while_boss_timer_runs():
+    bag = inventory(*(piece(i, {2: 3}) for i in range(1, 5)), piece(5, {22: 1}))
+    bag.update(equipped=4, bag=1)
+    saves = run_history(zones=[504] * 6, relic_inventory=bag)
+    state = saves[-1][1]
+    action = next_action(state, [], saves)
+    assert action.kind == "consider_ascension" and "505" in action.reason
+    checks = recommendation_checks(state, [], saves, action)
+    assert next(c for c in checks if c.kind == "relics").status == "recommended"
 
 
 def test_idle_swap_names_the_tradeoff_and_keeps_the_displaced_relic():

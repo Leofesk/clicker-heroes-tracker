@@ -1,6 +1,6 @@
 """Choose one manual next step for the idle build from the most recent save."""
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal as D, InvalidOperation, localcontext
 from itertools import groupby
 from operator import itemgetter
@@ -8,11 +8,12 @@ from operator import itemgetter
 from .gild_plan import TRANSFER_PRICE, best_gild_transfer
 from .hero_pace import sustained_boss_progress
 from .hero_damage import (BASE_DAMAGE, EARLY_HIRE_COSTS, HERO_PRICES, effective_ancient_level,
-                          normalized_hero_damage, normalized_team_damage, supports_damage_comparison)
+                          gild_multiplier_step, late_damage_pair, normalized_hero_damage, normalized_team_damage,
+                          supports_damage_comparison)
 from .math_game import ANCIENTS, GAME_DATA, OUTSIDERS, affordable, idle_plan, outsider_cost, outsider_plan
 from .purchase_plan import format_purchase_level, plan_purchases
 from .relic_plan import plan_relics
-from .run_efficiency import run_efficiency
+from .run_efficiency import compare_rates, damage_ratio, gild_opportunity, run_efficiency
 from .transcension_plan import repeat_run_detail
 
 
@@ -34,6 +35,7 @@ class Action:
     reason: str
     upgrades: tuple = ()
     purchase_detail: str = ""
+    rate_note: str = ""
 
 
 # The initial e12 gild-chart stages have a single damage hero. The later
@@ -52,7 +54,7 @@ def _hero_price_factor(state):
 
 def _hero_stage(state):
     gold = D(state["gold"])
-    if gold >= D("1e280") or any(int(hero_id) > 40 and D(hero["level"]) > 0
+    if gold >= D("1e280") or late_damage_pair(state) or any(int(hero_id) > 40 and D(hero["level"]) > 0
                                   for hero_id, hero in state["heroes"].items()):
         return None
     for stage in reversed(HERO_STAGES):
@@ -280,17 +282,32 @@ def at_boss_wall(state, observation):
     return observation.stalled and at_boss_frontier(state)
 
 
+def _late_carry(state):
+    if not late_damage_pair(state):
+        return None
+    hero_id = max(("39", "40"), key=lambda key: normalized_hero_damage(state, key))
+    if normalized_hero_damage(state, hero_id) * 2 >= normalized_team_damage(state):
+        return hero_id
+
+
 def _boss_hero_plan(state, income):
     """Choose the nearest damage milestone on the established hero route."""
     stage = _hero_stage(state)
     if stage is None:
-        return None
-    _, hero_id, name, cap = stage
+        # A buy here keeps the current gilds. Compare transfers separately.
+        hero_id = _late_carry(state)
+        if hero_id is None:
+            return None
+        name, cap = GAME_DATA["heroes"][hero_id], 9000
+    else:
+        _, hero_id, name, cap = stage
     heroes = state["heroes"]
     zone = state["run_zone"]
     retry = f"После покупки повторите босса зоны {zone + 1}."
 
     def compared_purchase(*, hire_only=False, waiting=False):
+        if stage is None:
+            return None
         compared = _compare_hero_purchases(state, stage[1], hire_only=hire_only, waiting=waiting)
         if compared:
             return Action("hero", compared.title, f"{compared.reason} {retry}", compared.upgrades)
@@ -301,6 +318,8 @@ def _boss_hero_plan(state, income):
     target = max(200, (current // 25 + 1) * 25)
     limit = cap
     if target > cap:
+        if stage is None:
+            return None
         index = HERO_STAGES.index(stage) + 1
         if index >= len(HERO_STAGES):
             return compared_purchase(hire_only=True)
@@ -604,6 +623,10 @@ def _gild_row(state, game):
 
 def _gild_purchase_row(state, game):
     """Among developed carries on the supported route, prefer the larger gain per gild."""
+    if late_damage_pair(state):
+        hero = max(("40", "39"), key=lambda key: normalized_hero_damage(state, key, gilds=0))
+        return next((r for r in reversed(game["gilds"]) if r[0] == hero
+                     and D(r[1].replace(",", "")) <= D(state["heroes"][hero]["level"])), None)
     row = _gild_row(state, game)
     if not row or int(row[2]) >= 280 or not supports_damage_comparison(state):
         return row
@@ -633,13 +656,71 @@ def _gild_target_levels(state, game, row):
     return game["heroes"][hero_id], D(levels.split("-")[0].replace(",", "")), D(entry.get("level", 0)), count
 
 
-def gild_review(state, game, action, *, observation=None):
+def _gild_batch(state, game, row, observation, income):
+    unopened = state["unopened_gilds"]
+    label = f"Позолота · накоплено {number(unopened)} шт."
+    open_label = f"Откройте позолоту · {number(unopened)} шт."
+    pace = income or observation
+    stuck = pace is not None and pace.boss_hold_seconds >= 300
+    fast = pace is not None and sustained_boss_progress(pace) is not None
+    if not state["transcensions"] or not row:
+        if fast:
+            return Check("gilds", label, "ok", "Боссы проходятся быстро. Пока копите позолоту.")
+        return Check("gilds", open_label, "recommended", "Откройте награды в игре. Пока оставьте их на получателях.")
+    name, required, level, _ = _gild_target_levels(state, game, row)
+    if level < required:
+        return Check("gilds", label, "ok", f"Копите до уровня {number(required)} героя «{name}».")
+    worn = D(state["heroes"][row[0]]["epicLevel"])
+    step = gild_multiplier_step(state)
+    base = 1 + worn * step
+    percent = unopened * step * 100 / base
+    gain = number(percent).replace(".", ",") if percent >= D(".01") else "< 0,01"
+    detail = f"Если все награды получит «{name}», прирост урона героя составит {gain} %. "
+    slowed = observation is not None and observation.stalled
+    if stuck or (not fast and (percent >= 5 or (slowed and percent >= 3))):
+        if stuck:
+            detail = "Босс не пройден за пять минут. " + detail
+        return Check("gilds", open_label, "critical" if stuck else "recommended",
+                     detail + "После автосохранения трекер проверит, сколько позолот выгодно перенести.")
+
+    def threshold(pct):
+        return number((base * pct / (100 * step)).to_integral_value(rounding="ROUND_CEILING"))
+
+    if fast:
+        detail += "Боссы проходятся быстро. Пока копите позолоту."
+    elif percent < 3:
+        detail += f"Копите до {threshold(3)} шт. для 3 % при замедлении или до {threshold(5)} шт. для 5 %."
+    else:
+        detail += f"Откройте при замедлении или накопите {threshold(5)} шт. для 5 %."
+    return Check("gilds", label, "ok", detail)
+
+
+def gild_review(state, game, action, *, observation=None, income=None):
     label = "Позолота"
+    unopened = state.get("unopened_gilds")
+    if unopened and (not action or action.kind not in {"ascend", "transcend", "consider_transcension"}):
+        row = _gild_purchase_row(state, game)
+        batch = _gild_batch(state, game, row, observation, income)
+        if batch.status != "ok" or not row or not state["transcensions"]:
+            return batch
+        # A new unopened reward must not hide a profitable transfer after a carry switch.
+        _, _, _, outside = _gild_target_levels(state, game, row)
+        pace = income or observation
+        if outside and (pace is None or not sustained_boss_progress(pace)):
+            transfer = _transfer_review(state, game, action, observation, row, min_gain=D(".05"))
+            if transfer.status == "recommended":
+                return replace(transfer, detail=f"{transfer.detail} {batch.label}. {batch.detail}")
+        return batch
     if not state["transcensions"]:
         return Check("gilds", label, "ok", "До первого Преодоления оставьте позолоту у текущих героев.")
     row = _gild_purchase_row(state, game)
     if not row:
         return Check("gilds", label, "ok", "До первого перехода по таблице позолоты выгоднее сохранить души.")
+    return _transfer_review(state, game, action, observation, row)
+
+
+def _transfer_review(state, game, action, observation, row, *, min_gain=D(0)):
+    label = "Позолота"
     hero, required, level, count = _gild_target_levels(state, game, row)
     if count == 0:
         return Check("gilds", label, "ok", f"Для переноса на героя «{hero}» нет позолот у других героев.")
@@ -661,14 +742,17 @@ def gild_review(state, game, action, *, observation=None):
               f"По {TRANSFER_PRICE} душ за штуку хватит на {number(affordable)} из {number(count)} позолот.")
     if not affordable:
         return Check("gilds", label, "ok", f"Отложите перенос на героя «{hero}». {budget}")
-    if observation is None or not observation.complete:
+    early = "unopened_gilds" in state and (observation is None or not observation.stalled)
+    if not early and (observation is None or not observation.complete):
         return Check("gilds", label, "unknown", f"{budget} Для оценки замедления нужны пять минут наблюдений.")
     compare_hero = action is not None and action.kind == "hero"
-    if (not observation.stalled or (action and action.kind == "outsiders")
-            or (compare_hero and not at_boss_frontier(state))):
+    if ((not early and not observation.stalled) or (action and action.kind == "outsiders")
+            or (compare_hero and not early and not at_boss_frontier(state))):
         return Check("gilds", label, "ok", f"{budget} Проверьте перенос при подтверждённом замедлении после прокачки.")
     estimate = best_gild_transfer(state, row[0], affordable)
     if estimate is None:
+        if early or min_gain:
+            return Check("gilds", label, "ok", "На этом этапе перенос по таблице проверим при замедлении.")
         if compare_hero:
             return Check("gilds", label, "ok", f"{budget} Сначала купите уровни героя. Для этой стадии "
                          "нет проверенного сравнения покупок по урону.")
@@ -678,6 +762,8 @@ def gild_review(state, game, action, *, observation=None):
         explanation = "Полный перенос выбран по таблице позолоты для поздней стадии. Прогноз изменения урона недоступен."
     else:
         qty, ratio = estimate
+        if ratio - 1 < min_gain:
+            return Check("gilds", label, "ok", "Копите позолоту для более крупного переноса.")
         if qty and compare_hero:
             if len(action.upgrades) != 1:
                 return Check("gilds", label, "ok", f"{budget} Сначала выполните рекомендацию по героям.")
@@ -700,7 +786,7 @@ def gild_review(state, game, action, *, observation=None):
         return Check("gilds", label, "ok", f"{budget} С учётом потери душ и позолоты у других героев "
                      f"расчёт не подтверждает рост урона от переноса на героя «{hero}».")
     partial = qty < count
-    if partial and not at_boss_wall(state, observation):
+    if partial and not early and not at_boss_wall(state, observation):
         return Check("gilds", label, "ok", f"{budget} Частичный перенос стоит проверить при остановке у босса.")
     cost = qty * TRANSFER_PRICE
     title = ("Перенесите часть позолоты" if partial else "Перенесите всю позолоту") + f" на героя «{hero}»"
@@ -767,9 +853,10 @@ def last_upgrade_outcome(snapshots):
             # The purchase can use up the gold that identified the hero's stage.
             for snapshot in (later, old):
                 stage = _hero_stage(snapshot)
-                if not stage or stage[1] not in old["heroes"] or stage[1] not in later["heroes"]:
+                hero_id = stage[1] if stage else _late_carry(snapshot)
+                if hero_id not in old["heroes"] or hero_id not in later["heroes"]:
                     continue
-                _, hero_id, name, _ = stage
+                name = GAME_DATA["heroes"][hero_id]
                 before = int(D(old["heroes"][hero_id]["level"]))
                 after = int(D(later["heroes"][hero_id]["level"]))
                 if after < before:
@@ -1029,16 +1116,153 @@ def _compare_farming(state, events, action, observation, ascension, relic_plan):
                   " ".join(filter(None, (compared, frontier, plan, purchase, wait, reminder))))
 
 
+def _gold_wait(state, snapshots, observation, key, target):
+    start = observation.samples[0].stamp
+    before = next(s for t, s in reversed(snapshots) if t == start)
+    level = int(D(state["heroes"][key]["level"]))
+    old = int(D(before["heroes"].get(key, {}).get("level", 0)))
+    if old > level:
+        return None
+    factor = _hero_price_factor(state)
+    gold = D(state["gold"])
+    income = gold - D(before["gold"]) + _hero_levels_cost(key, old, level, factor)
+    if income <= 0:
+        return None
+    remaining = _hero_levels_cost(key, level, target, factor) - gold
+    seconds = remaining * observation.elapsed / income
+    if 0 < seconds <= 300:
+        return int(seconds.to_integral_value(rounding="ROUND_CEILING"))
+    return None
+
+
+def _rate_choice(state, events, snapshots, observation, hero):
+    ratio, wait = None, 0
+    if hero and hero.upgrades:
+        name, target = hero.upgrades[0]
+        key = next(k for k, title in GAME_DATA["heroes"].items() if title == name)
+        if hero.kind == "farm":
+            wait = _gold_wait(state, snapshots, observation, key, int(target))
+        if wait is not None:
+            ratio = damage_ratio(state, [(key, int(target))])
+            if ratio is None or ratio < D("1.1"):
+                return None
+    rates = compare_rates(state, events, snapshots, observation, ratio, wait or 0)
+    if rates is None:
+        return None
+    detail = rates.detail(number)
+    if ratio is not None and rates.continuation > rates.restart * D("1.2"):
+        return replace(hero, reason=f"{detail} {hero.reason}", rate_note=detail)
+    if ratio is not None:
+        detail += f" Проверена покупка «{hero.upgrades[0][0]}» до уровня {number(hero.upgrades[0][1])}."
+        if rates.continuation > rates.restart:
+            detail += " Перевес не превышает запас в 20%, поэтому действует правило 15 минут."
+    elif hero and hero.upgrades:
+        detail += " На следующий рубеж героя пока не хватает золота."
+    return Action("ascend", "Сделайте Вознесение", detail, rate_note=detail)
+
+
+def _gild_retry(state, events, snapshots):
+    """One bounded retry from the first qualifying 15-minute window."""
+    if not at_boss_frontier(state) or not late_damage_pair(state):
+        return None
+    history = observe_run(state, snapshots, window=1080, income_only=True)
+    last = history.samples[-1]
+    first = next(p for p in history.samples if p.pending >= last.pending * D(".99"))
+    remaining = 1080 - (last.stamp - first.stamp)
+    if remaining <= 0:
+        return None
+    # Freeze the decision at the original deadline. Later gold and newly
+    # opened gilds must neither create a second trial nor cut this one short.
+    i = len(snapshots) - 1
+    while i and snapshots[i - 1][0] >= first.stamp + 900:
+        i -= 1
+    prior = snapshots[:i + 1]
+    before = prior[-1][1]
+    if before.get("run_zone") != last.zone or not before.get("can_ascend"):
+        return None
+    pace = observe_run(before, prior)
+    if not at_boss_wall(before, pace):
+        return None
+    key = _late_carry(before)
+    if not key:
+        return None
+    level = int(D(before["heroes"][key]["level"]))
+    target = (level // 25 + 1) * 25
+    wait = _gold_wait(before, prior, pace, key, target)
+    if wait is None or wait > 180:
+        return None
+    opportunity = gild_opportunity(before, prior, key)
+    if not opportunity:
+        return None
+    missing, count, rate = opportunity
+    rates = compare_rates(before, events, prior, pace, None)
+    rate = rate * 300 / (300 + wait)
+    if not rates or rate <= rates.restart * D("1.2"):
+        return None
+    name = GAME_DATA["heroes"][key]
+    check = ""
+    if state.get("unopened_gilds"):
+        check = f"Откройте позолоту в игре — {number(state['unopened_gilds'])} шт. "
+    elif "unopened_gilds" not in state and state["heroes"][key].get("epicLevel") == before["heroes"][key].get("epicLevel"):
+        check = (f"Возможный запас позолоты по рекорду цикла — около {missing} шт. "
+                 "Проверьте награды в игре и откройте доступные. ")
+    if D(state["heroes"][key]["level"]) < target:
+        check += f"Цель для героя «{name}» — уровень {target}. "
+    detail = (f"После усиления с позолотой ≈{number(rate)} душ/ч, после Вознесения ≈{number(rates.restart)} душ/ч. "
+              f"Похожих эпизодов — {count}. Уверенность низкая.")
+    return Action("farm", f"Повторите бой с боссом зоны {last.zone + 1} · осталось {remaining // 60}:{remaining % 60:02d}",
+                  f"{check}Включите продвижение. {detail}", rate_note=detail)
+
+
+def _recent_trial(events, snapshots, income):
+    """Reconstruct a recommended purchase from the evidence available before it."""
+    for i in range(len(snapshots) - 1, 0, -1):
+        stamp, after = snapshots[i]
+        if stamp <= income.samples[0].stamp:
+            break
+        before = snapshots[i - 1][1]
+        if (before["heroes"] == after["heroes"] or not at_boss_frontier(before)
+                or not any(int(D(h["level"])) // 25 > int(D(before["heroes"].get(key, {}).get("level", 0))) // 25
+                           for key, h in after["heroes"].items())):
+            continue
+        prior = snapshots[:i]
+        pace = observe_run(before, prior)
+        if not at_boss_wall(before, pace):
+            continue
+        assessment = assess_ascension(before, prior)
+        if not assessment.ready:
+            continue
+        offer = _boss_hero_plan(before, assessment.observation)
+        if not offer or not offer.upgrades:
+            continue
+        name, target = offer.upgrades[0]
+        if not any(GAME_DATA["heroes"].get(key) == name and D(h["level"]) >= target
+                   for key, h in after["heroes"].items()):
+            continue
+        choice = _rate_choice(before, events, prior, pace, offer)
+        if choice and choice.kind in {"hero", "farm"}:
+            elapsed = snapshots[-1][0] - stamp
+            if elapsed >= 300:
+                note = "После усиления прошло пять минут. Прирост за 15 минут по-прежнему не превышает 1%."
+                return Action("ascend", "Сделайте Вознесение", note, rate_note=note)
+            return Action("farm", f"Проверьте усиление героя «{name}»",
+                          f"После покупки прошло {elapsed // 60}:{elapsed % 60:02d} из 5:00. "
+                          f"Прогноз до покупки — {choice.rate_note}", rate_note=choice.rate_note)
+
+
 def next_action(state, events, snapshots, *, observation=None, ascension=None, relic_plan=None):
     observation = observation or observe_run(state, snapshots)
     ascension = ascension or assess_ascension(state, snapshots)
-    action = _progression_action(state, events, observation=observation, ascension=ascension)
+    action = _progression_action(state, events, snapshots, observation=observation, ascension=ascension)
     relics = state.get("relic_inventory")
     relic_plan = relic_plan or plan_relics(relics, state.get("ancients"))
     if action.kind == "farm" and ascension.first_run_payoff and state.get("can_ascend") is False:
         return action  # Gold is being saved for the first Ascension.
+    if action.kind == "farm" and action.rate_note:
+        return action
     if relics and relics["bag"]:
-        if action.kind in {"farm", "optional_hero"} and relic_plan.moves:
+        if (action.kind == "farm" and relic_plan.moves and relics["equipped"] < relics["capacity"]
+                and not observation.stalled and not action.upgrades):
             return Action("relics", relic_plan.title, relic_plan.detail)
         if (action.kind in {"farm", "optional_hero"} and "pieces" not in relics
                 and relics["equipped"] < relics["capacity"] and not observation.stalled):
@@ -1051,18 +1275,18 @@ def next_action(state, events, snapshots, *, observation=None, ascension=None, r
     if action.kind in {"ascend", "transcend", "consider_transcension"}:
         reminder = relic_reset_detail(relics, relic_plan, action.kind)
         if reminder:
-            return Action(action.kind, action.title, f"{action.reason} {reminder}", action.upgrades)
+            return replace(action, reason=f"{action.reason} {reminder}")
     if action.kind in {"farm", "hero"} and ascension.observation.boss_hold_seconds:
         wait = ascension.wait_detail()
         if wait:
-            return Action(action.kind, action.title, f"{action.reason} {wait}", action.upgrades)
+            return replace(action, reason=f"{action.reason} {wait}")
     if action.kind == "farm":
         _, outlook = _ascension_outlook(state, ascension)
         return Action(action.kind, action.title, action.reason + " " + outlook, action.upgrades)
     return action
 
 
-def _progression_action(state, events, *, observation, ascension):
+def _progression_action(state, events, snapshots, *, observation, ascension):
     balance = D(state["heroSouls"])
     zone = state.get("run_zone")
     stalled = observation.stalled
@@ -1090,18 +1314,29 @@ def _progression_action(state, events, *, observation, ascension):
     outsiders = outsider_purchase(state)
     if outsiders:
         return outsiders
+    boss_plan = _boss_hero_plan(state, ascension.observation) if at_boss_wall(state, observation) else None
     if ascension.ready:
+        if not ascension.first_run:
+            retry = _gild_retry(state, events, snapshots)
+            if retry:
+                return retry
+            trial = _recent_trial(events, snapshots, ascension.observation)
+            if trial:
+                return trial
+            if at_boss_wall(state, observation):
+                choice = _rate_choice(state, events, snapshots, observation, boss_plan)
+                if choice:
+                    return choice
         return Action("ascend", "Сделайте Вознесение", ascension.reason())
     if ascension.first_run_payoff and state.get("can_ascend") is False:
         title = ("Поднимите Аменхотепа до уровня 150" if D(state["heroes"].get("20", {}).get("level", 0)) < 150
                  else "Накопите золото на улучшения для Вознесения Аменхотепа")
         return Action("farm", title, ascension.reason())
-    boss_plan = _boss_hero_plan(state, ascension.observation) if at_boss_wall(state, observation) else None
     hero = boss_plan or hero_upgrade(state, stalled=stalled)
     # Spending souls or unlocking Ascension can take priority while saving gold.
-    if stalled and (at_boss_frontier(state) or hero is None):
-        gilds = gild_review(state, GAME_DATA, hero, observation=observation)
-        if gilds.status == "recommended":
+    if "unopened_gilds" in state or (stalled and (at_boss_frontier(state) or hero is None)):
+        gilds = gild_review(state, GAME_DATA, hero, observation=observation, income=ascension.observation)
+        if gilds.status in {"recommended", "critical"}:
             return Action("gilds", gilds.label, gilds.detail)
     fast_progress = None
     if hero and (boss_plan is None or hero.kind == "hero"):
@@ -1153,7 +1388,9 @@ def _progression_action(state, events, *, observation, ascension):
             return Action("farm", f"Повторите попытку на боссе зоны {zone + 1}",
                           f"{reason} «{stage[2]}» уже на уровне {level}. Для оценки продвижения с текущей прокачкой "
                           f"собрано {minutes}:{seconds:02d} из {observation.window // 60}:00.")
-        if stage is None:
+        if late_damage_pair(state):
+            reason += " При замедлении за пять минут трекер проверит стоимость следующего рубежа урона."
+        elif stage is None:
             reason += " Для этой стадии у трекера пока нет расчёта следующего усиления героя."
         wait = ascension.decision_wait_seconds
         if wait:
@@ -1203,6 +1440,8 @@ def hero_review(state, action):
         if purchase and purchase.title == action.title:
             return Check("hero", "Герои", "ok", purchase.title + ".")
     if stage is None or stage[1] not in state["heroes"]:
+        if late_damage_pair(state):
+            return Check("hero", "Герои", "ok", "Уровни Гога и Упуаута проверим при замедлении у босса.")
         return Check("hero", "Герои", "unknown", "Для текущей стадии нет подтверждённого плана прокачки за золото.")
     _, hero_id, name, _ = stage
     current = number(state["heroes"][hero_id]["level"])
@@ -1416,9 +1655,7 @@ def recommendation_checks(state, events, snapshots, action, *, observation=None,
         ascension_label = "Вознесение — сделайте сейчас"
     elif action.kind == "consider_ascension":
         ascension_label = "Вознесение — можно сделать сейчас"
-    elif action.kind == "consider_transcension":
-        ascension_label = "Вознесение"
-    elif ascension_status == "unknown":
+    elif action.kind == "consider_transcension" or ascension_status == "unknown":
         ascension_label = "Вознесение"
     inventory = state.get("relic_inventory")
     relic_plan = relic_plan or plan_relics(inventory, state.get("ancients"))

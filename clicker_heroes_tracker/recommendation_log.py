@@ -36,6 +36,7 @@ class RecommendationJournal(RotatingFileHandler):
             "run_started_ms": state.get("run_started_ms"),
             "zone": state.get("currentZoneHeight"),
             "run_zone": state.get("run_zone"),
+            "unopened_gilds": state.get("unopened_gilds"),
             "hero_souls": state.get("heroSouls"),
             "pending_souls": state.get("pending"),
             "gold": state.get("gold"),

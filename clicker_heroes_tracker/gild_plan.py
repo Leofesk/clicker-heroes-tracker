@@ -1,7 +1,7 @@
 """Estimate team autoattack after a targeted transfer at 80 hero souls per gild."""
 from decimal import Decimal as D
 
-from .hero_damage import (effective_ancient_level, normalized_hero_damage,
+from .hero_damage import (effective_ancient_level, late_damage_pair, normalized_hero_damage,
                           normalized_team_damage, supports_damage_comparison)
 
 
@@ -37,7 +37,7 @@ def _best_quantity(team, soul_factor, recipient_gain, donors, limit):
 
 def best_gild_transfer(state, recipient, limit):
     """Return quantity and estimated team DPS ratio, or None outside the supported route."""
-    if not supports_damage_comparison(state):
+    if not supports_damage_comparison(state) and not (recipient in {"39", "40"} and late_damage_pair(state)):
         return None
     heroes = state["heroes"]
     if "upgradeDamageMultiplier" not in heroes[recipient]:

@@ -140,6 +140,22 @@ def local_reader(tmp_path):
     return path, data, history, SaveReader(path, history)
 
 
+@pytest.mark.parametrize(("record", "claimed", "expected"), [
+    (99, 0, 0), (100, 0, 1), (109, 100, 0), (110, 100, 1),
+    (342, 310, 3), (342, 340, 0), (342, None, None),
+    (342, 350, None), (342, 311, None), (None, 90, None),
+])
+def test_unopened_gilds_use_cycle_record_and_claimed_milestones(local_reader, record, claimed, expected):
+    _, data, history, _ = local_reader
+    data.update(highestFinishedZonePersist=record, epicHeroReceivedUpTo=claimed,
+                highestFinishedZone=20, extraGildsAwarded=18, purchasedGilds=18)
+    if record is None:
+        del data["highestFinishedZonePersist"]
+    history.ingest(data, 1000)
+    snapshots, _ = history.read()
+    assert snapshots[-1][1].get("unopened_gilds") == expected
+
+
 def test_manual_refresh_with_unchanged_file_metadata(local_reader):
     path, data, history, reader = local_reader
     reader.refresh()
