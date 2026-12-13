@@ -59,7 +59,9 @@ def test_claim_then_recalculate_real_recipients_without_waiting_for_a_wall():
     (33, [500, 501, 502, 503, 504, 505], "ok"),
     (34, [500, 501, 502, 503, 504, 505], "recommended"),
     (40, [500, 510, 520, 530, 540, 550], "ok"),
-    (1, [504] * 6, "critical"),
+    (1, [504] * 6, "ok"),
+    (20, [504] * 6, "ok"),
+    (21, [504] * 6, "recommended"),
 ])
 def test_batch_gild_thresholds_follow_damage_and_pace(unopened, zones, status):
     saves = run_history(zones=zones, unopened_gilds=unopened, gold="1e50",
@@ -83,7 +85,19 @@ def test_batch_adjusts_to_new_gild_count_and_uses_uninterrupted_boss_timer():
     pace = observe_run(state, saves)
     assert pace.elapsed == 0
     assert "31 шт." in gild_review(state, GAME_DATA, None, observation=pace).detail
+    assert next_action(state, [], saves).kind != "gilds"
+    state["unopened_gilds"] = 31
     assert next_action(state, [], saves).kind == "gilds"
+
+
+@pytest.mark.parametrize(("outside", "step", "expected"), [(2, 0, False), (50, 0, True), (50, 10, False)])
+def test_transfer_skips_tiny_gains_and_fast_progress(outside, step, expected):
+    heroes = {"7": {"level": "2000", "epicLevel": "670", "upgradeDamageMultiplier": "20"},
+              "20": {"level": "150", "epicLevel": str(outside)}}
+    saves = run_history(zones=[504 + step * i for i in range(6)], heroes=heroes,
+                        unopened_gilds=0, heroSouls="8000", gold="1e50",
+                        ancients={"5": {"level": "2000"}, "16": {"level": "4000000"}})
+    assert (next_action(saves[-1][1], [], saves).kind == "gilds") == expected
 
 
 def test_small_batch_does_not_hide_a_large_transfer_to_the_new_carry():

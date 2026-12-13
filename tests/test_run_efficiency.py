@@ -81,3 +81,18 @@ def test_slow_damage_on_an_unfinished_regular_zone_can_also_make_farming_unprodu
 def test_unavailable_or_low_value_resets_and_detours_do_not_promote_early_ascension(changes):
     saves = run_history(zones=[4174] * 6, gold="1e290", **changes)
     assert next_action(saves[-1][1], [], saves).kind != "consider_ascension"
+
+
+def test_long_boss_stall_offers_smaller_reset_only_after_continuous_flat_play():
+    saves = run_history(offsets=range(0, 1801, 60), zones=[4174] * 31, gold="1e290",
+                        ancients={"5": {"level": "40"}, "16": {"level": "1600"}})
+    state = saves[-1][1]
+    action = next_action(state, [], saves)
+    assert action.kind == "consider_ascension" and "30 минут" in action.reason
+    assert next_action(state, [], saves[1:]).kind == "farm"
+    assert next_action(state, [], saves[:5] + saves[8:]).kind == "farm"
+    saves[0][1]["pending"] = "4999"
+    assert next_action(state, [], saves).kind == "farm"
+    saves[0][1]["pending"] = "5000"
+    state["ancients"]["5"]["level"] = "100"
+    assert next_action(state, [], saves).kind == "farm"

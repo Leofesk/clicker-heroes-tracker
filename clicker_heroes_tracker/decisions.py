@@ -663,7 +663,9 @@ def _gild_batch(state, game, row, observation, income):
     pace = income or observation
     stuck = pace is not None and pace.boss_hold_seconds >= 300
     fast = pace is not None and sustained_boss_progress(pace) is not None
-    if not state["transcensions"] or not row:
+    if not row and state["transcensions"]:
+        return Check("gilds", label, "ok", "Копите позолоту до выбора основного героя.")
+    if not state["transcensions"]:
         if fast:
             return Check("gilds", label, "ok", "Боссы проходятся быстро. Пока копите позолоту.")
         return Check("gilds", open_label, "recommended", "Откройте награды в игре. Пока оставьте их на получателях.")
@@ -677,10 +679,10 @@ def _gild_batch(state, game, row, observation, income):
     gain = number(percent).replace(".", ",") if percent >= D(".01") else "< 0,01"
     detail = f"Если все награды получит «{name}», прирост урона героя составит {gain} %. "
     slowed = observation is not None and observation.stalled
-    if stuck or (not fast and (percent >= 5 or (slowed and percent >= 3))):
+    if not fast and percent >= (3 if stuck or slowed else 5):
         if stuck:
             detail = "Босс не пройден за пять минут. " + detail
-        return Check("gilds", open_label, "critical" if stuck else "recommended",
+        return Check("gilds", open_label, "recommended",
                      detail + "После автосохранения трекер проверит, сколько позолот выгодно перенести.")
 
     def threshold(pct):
@@ -716,7 +718,10 @@ def gild_review(state, game, action, *, observation=None, income=None):
     row = _gild_purchase_row(state, game)
     if not row:
         return Check("gilds", label, "ok", "До первого перехода по таблице позолоты выгоднее сохранить души.")
-    return _transfer_review(state, game, action, observation, row)
+    pace = income or observation
+    if unopened == 0 and pace is not None and sustained_boss_progress(pace):
+        return Check("gilds", label, "ok", "Боссы проходятся быстро. Отложите перенос позолоты.")
+    return _transfer_review(state, game, action, observation, row, min_gain=D(".03") if unopened == 0 else D(0))
 
 
 def _transfer_review(state, game, action, observation, row, *, min_gain=D(0)):
@@ -751,7 +756,7 @@ def _transfer_review(state, game, action, observation, row, *, min_gain=D(0)):
         return Check("gilds", label, "ok", f"{budget} Проверьте перенос при подтверждённом замедлении после прокачки.")
     estimate = best_gild_transfer(state, row[0], affordable)
     if estimate is None:
-        if early or min_gain:
+        if early or state.get("unopened_gilds"):
             return Check("gilds", label, "ok", "На этом этапе перенос по таблице проверим при замедлении.")
         if compare_hero:
             return Check("gilds", label, "ok", f"{budget} Сначала купите уровни героя. Для этой стадии "
@@ -1083,7 +1088,17 @@ def _productive_transcension(state, events, *, early=False):
     return Action("transcend", "Сделайте Преодоление", reason)
 
 
-def _compare_farming(state, events, action, observation, ascension, relic_plan):
+def _long_boss_stall(state, snapshots, observation, ascension):
+    if not (observation.stalled and ascension.slow_income and ascension.can_ascend
+            and ascension.observation.boss_hold_seconds >= 900
+            and ascension.current_level and ascension.after_level
+            and ascension.after_level >= D("1.5") * ascension.current_level):
+        return False
+    pace = observe_run(state, snapshots, window=1800, income_only=True, require_frontier=True)
+    return pace.boss_hold_seconds >= 1800 and pace.gained_souls == 0
+
+
+def _compare_farming(state, events, action, observation, ascension, relic_plan, snapshots):
     efficiency = run_efficiency(state, ascension.observation)
     if efficiency is None:
         return action
@@ -1091,13 +1106,17 @@ def _compare_farming(state, events, action, observation, ascension, relic_plan):
     points = observation.samples
     slow_zone = observation.stalled and points[-1].selected_zone == points[-1].zone + 1
     # Give a just-purchased hero milestone its first retry on a supported route.
-    if not (efficiency.slower_than_run and ascension.can_ascend and ascension.strong_gain
+    extended = not ascension.strong_gain and _long_boss_stall(state, snapshots, observation, ascension)
+    if not (efficiency.slower_than_run and ascension.can_ascend and (ascension.strong_gain or extended)
             and (efficiency.recent_wall or slow_zone) and points and points[-1].at_frontier
             and (observation.elapsed or _hero_stage(state) is None)):
         return Action(action.kind, action.title, f"{action.reason} {compared}", action.upgrades)
     zone = state["run_zone"]
     held = ascension.observation.boss_hold_seconds
-    if held:
+    if extended:
+        frontier = (f"У босса {zone + 1} за 30 минут активной игры награда не выросла. "
+                    "При такой задержке достаточно роста цели на 50%, чтобы рассмотреть Вознесение.")
+    elif held:
         minutes, seconds = divmod(held, 60)
         frontier = f"У босса {zone + 1} рекорд стоит {minutes}:{seconds:02d} или дольше."
     elif efficiency.recent_wall:
@@ -1271,7 +1290,7 @@ def next_action(state, events, snapshots, *, observation=None, ascension=None, r
                           f"В сумке {relics['bag']}. Откройте реликвии в игре и поставьте предмет в свободное место, "
                           "чтобы его бонус действовал в этом забеге.")
     if action.kind == "farm" and not ascension.first_run:
-        action = _compare_farming(state, events, action, observation, ascension, relic_plan)
+        action = _compare_farming(state, events, action, observation, ascension, relic_plan, snapshots)
     if action.kind in {"ascend", "transcend", "consider_transcension"}:
         reminder = relic_reset_detail(relics, relic_plan, action.kind)
         if reminder:
@@ -1382,11 +1401,12 @@ def _progression_action(state, events, snapshots, *, observation, ascension):
         minutes, seconds = divmod(held, 60)
         reason = f"Рекорд держится на зоне {zone} не менее {minutes} мин {seconds} с."
         stage = _hero_stage(state)
-        if observation.elapsed < held and not observation.complete and stage and D(state["heroes"].get(stage[1], {}).get("level", 0)) > 0:
-            level = number(state["heroes"][stage[1]]["level"])
+        carry = stage[1] if stage else _late_carry(state)
+        if observation.elapsed < held and not observation.complete and carry and D(state["heroes"].get(carry, {}).get("level", 0)) > 0:
+            level = number(state["heroes"][carry]["level"])
             minutes, seconds = divmod(observation.elapsed, 60)
             return Action("farm", f"Повторите попытку на боссе зоны {zone + 1}",
-                          f"{reason} «{stage[2]}» уже на уровне {level}. Для оценки продвижения с текущей прокачкой "
+                          f"{reason} «{GAME_DATA['heroes'][carry]}» уже на уровне {level}. Для оценки продвижения с текущей прокачкой "
                           f"собрано {minutes}:{seconds:02d} из {observation.window // 60}:00.")
         if late_damage_pair(state):
             reason += " При замедлении за пять минут трекер проверит стоимость следующего рубежа урона."
@@ -1569,7 +1589,7 @@ def _ascension_outlook(state, ascension):
     plan_note = ""
     if not ascension.strong_gain:
         plan_note = (f" Цель патриарха «{ANCIENTS[5]}» сейчас — {number(ascension.current_level)}, "
-                     f"после Вознесения — {number(ascension.after_level)}. Для рекомендации нужна цель вдвое выше.")
+                     f"после Вознесения — {number(ascension.after_level)}. Обычный порог — удвоение цели.")
     obs = ascension.observation
     minutes, seconds = divmod(obs.elapsed, 60)
     if not obs.complete:
